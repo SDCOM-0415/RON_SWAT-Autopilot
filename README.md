@@ -1,6 +1,6 @@
 # RON SWAT Autopilot
 
-基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.14**。
+基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.15**。
 
 > **原始项目与署名**：本项目的原始 v1.0 来自 Nexus Mods 的 [SWAT Autopilot（Mod #8900）](https://www.nexusmods.com/readyornot/mods/8900)，原始页面上传者为 **CostMillion**，原始发布于 **2026-10-06**。本 GitHub 仓库为后续修改和历史归档，**并非从零创作原始 Mod**。请保留原作者署名。
 
@@ -18,6 +18,12 @@
 默认模式中，已验证可重定向的金队/红队命令尽量转给蓝队；蓝队的原地待命、持续掩护最多约 30 秒后恢复护航。队员交战遵循游戏原生规则，不主动攻击正在投降或受控制的人员。
 
 任务逻辑优先处理**安全可上报人员与证物**；无已知任务时通过前沿选门、分阶段移动和破门探索。红队独立监测成员移动、避免门之间的循环失败；蓝队在队长受伤时保护优先、保持动态跟随。
+
+## 与 Changes in Game Mechanics 的兼容性
+
+本项目可与 [Changes in Game Mechanics（Nexus #9238）](https://www.nexusmods.com/readyornot/mods/9238) 分开安装。v1.5.15 将安全可报告/可收集 Actor 的派单与可变全局评分解耦，不修改第三方 Blueprint、阵营、叛变或评分表。**尚未完成双 Mod 在同一局的共同实机测试，不能保证所有配置无冲突。**
+
+详见 [Game Mechanics 兼容性分析与回归要求](docs/CHANGES_IN_GAME_MECHANICS_COMPAT.md)。依据第三方 Mod 的 Nexus 再分发权限，仓库和 Vortex 包不提供该 Mod 的解包文件。
 
 ## 安装
 
@@ -37,7 +43,7 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 
 ## 版本、历史与验证
 
-- `Scripts/main.lua` 是最新维护源码（v1.5.14）。
+- `Scripts/main.lua` 是最新维护源码（v1.5.15）。
 - **所有历史源码只通过 Git commit 保存**：自 v1.0 起，每次迭代都在同一个 `Scripts/main.lua` 路径提交修改；原先重复存储的 `history/` 目录已从当前分支删除。两个 v1.0 调试变体也有各自的提交。
 - 可以在 GitHub 查看 [该脚本的提交历史](https://github.com/SDCOM-0415/RON_SWAT-Autopilot/commits/main/Scripts/main.lua)，选择任意提交查看当时的源码；无需在仓库里建立版本副本。
 - [CHANGELOG.md](CHANGELOG.md) 记录各版本修复细节、实机日志与验证状态；提交按版本顺序导入，**导入的提交时间不是当年的开发日期**。

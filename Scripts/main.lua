@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.14 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.15 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.14-frontier-path-preservation"
+local MOD_VERSION = "1.5.15-game-mechanics-coexistence"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -2274,6 +2274,14 @@ smart_dispatch=function(ctx,t,idle)
             tostring(score.rc),tostring(score.rt),tostring(score.ec),tostring(score.et)))
     end
     scan_world(ctx,t)
+    if ((score.rp==0 and #(ctx.smart_people or {})>0)
+        or (score.ep==0 and #(ctx.smart_evidence or {})>0))
+        and t-(ctx.score_actor_divergence_log_t or -1e9)>=30 then
+        ctx.score_actor_divergence_log_t=t
+        smartlog(string.format('[COMPAT][SCORE_ACTOR_DIVERGENCE] pending actor candidates despite zero global remainder: people=%d report_remaining=%s evidence=%d evidence_remaining=%s; actor state wins, scoring config unchanged',
+            #(ctx.smart_people or {}),tostring(score.rp),
+            #(ctx.smart_evidence or {}),tostring(score.ep)))
+    end
     if current_task_result(ctx,t,score) then return false end
     -- Team-specific activity grace: BLUE escort/arrest/evidence MUST NOT block
     -- RED's search planner. A currently issued RED task still has its own
@@ -2285,17 +2293,18 @@ smart_dispatch=function(ctx,t,idle)
     local target
     -- priority: SAFE report candidates -> outstanding evidence -> local sweep
     -- -> unexplored room. Never order an officer toward a known active armed suspect.
-    -- GameMechanics can change report/evidence scoring rows independently
-    -- of physical actor state. Do not suppress actual unresolved objects just
-    -- because a global score count says 0 remaining.
+    -- GameMechanics may change required score groups independently of actor state.
+    -- Always consider scanned, confirmed-safe report/collectable candidates;
+    -- a zero/unknown GLOBAL remaining score must not hide a pending actor.
+    -- Score-only fallback probes remain gated by positive score counters.
     if split_roles() then
         -- Objective-first: only already-safe, confirmed reportable people and
         -- collectible evidence. Native SWAT AI handles threatening suspects
         -- under game ROE; this mod never directly orders a lethal shot.
         -- Clearing doors is an auxiliary action for reaching/discovering more
         -- reportable persons and evidence.
-        target=(score.rp~=0) and closest_target(ctx,origin,ctx.smart_people,t,"guard_task") or nil
-        if not target and score.ep~=0 then
+        target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task")
+        if not target then
             target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task")
         end
         -- Long-distance items are not made ineligible. They are deferred in
@@ -2325,8 +2334,8 @@ smart_dispatch=function(ctx,t,idle)
     else
         -- RED/BLUE team enum unavailable: dispatch through GOLD only once.
         -- No guessed team IDs and no second simultaneous BLUE command.
-        target=(score.rp~=0) and closest_target(ctx,origin,ctx.smart_people,t) or nil
-        if not target and score.ep~=0 then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
+        target=closest_target(ctx,origin,ctx.smart_people,t)
+        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
         if not target then target=closest_room(ctx,origin,t) end
         if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
             target=probe_nearby(ctx,origin,t)
@@ -2362,8 +2371,8 @@ local function blue_auto_dispatch(ctx,t)
     if t<(ctx.blue_replan_after or -1e9) then return false end
     local origin=command_origin(ctx,"blue")
     if not origin then return false end
-    local target=(score.rp~=0) and closest_target(ctx,origin,ctx.smart_people,t,"smart_task") or nil
-    if not target and score.ep~=0 then target=closest_target(ctx,origin,ctx.smart_evidence,t,"smart_task") end
+    local target=closest_target(ctx,origin,ctx.smart_people,t,"smart_task")
+    if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"smart_task") end
     if target and target.kind~='door' and dist(origin,target.pos)>SWAT_AUTOPILOT_SWEEP_CFG.remote_objective_prefer_door then
         local doorway=closest_room(ctx,origin,t,"smart_task")
         if doorway and dist(origin,doorway.pos)+300<dist(origin,target.pos) then target=doorway end
@@ -2686,8 +2695,9 @@ local function guard_dispatch(ctx,t)
         end
         return best
     end
-    local item=(score.rp~=0 and safe_local(ctx.smart_people) or nil)
-        or (score.ep~=0 and safe_local(ctx.smart_evidence) or nil)
+    -- GameMechanics may suppress ordinary evidence scoring or adjust report groups.
+    -- A known safe actor stays actionable regardless of the global counters.
+    local item=safe_local(ctx.smart_people) or safe_local(ctx.smart_evidence)
     if item then
         -- Explicitly favour maintaining escort proximity over remote tasks.
         local ok=issue_task(ctx,item,t,score,team_guard(),"guard_task")
