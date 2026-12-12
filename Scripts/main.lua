@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.10 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.11 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.10-door-livelock-recovery"
+local MOD_VERSION = "1.5.11-fast-frontier-progress"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -59,7 +59,7 @@ local FALLIN_THRESHOLD = 12         -- FallIn activities per period above which 
 local AUTO_IDLE_S = 8               -- autopilot started while walking: nobody moves / acts for this long -> back to "move to the door"
 local MOVE_EPS = 100                -- a SWAT that moved less than this over that time counts as "not moving"
 local STALL_S = 12                  -- auto planner runs after this much genuine inactivity
-local SMART_SCAN_S = 4              -- avoid scanning the world on every tick
+local SMART_SCAN_S = 3              -- avoid scanning the world on every tick
 local SMART_TASK_S = 24             -- time to let the SWAT perform a task before re-planning
 local SMART_ACTIVITY_GRACE_S = 4     -- do not override an arrest, evidence or breach activity
 local SMART_RANGE = 3000           -- local-range threshold is used ONLY for logging, never for filtering
@@ -68,9 +68,13 @@ SWAT_AUTOPILOT_SWEEP_CFG={
     travel_max_s=160, nav_stall_s=18, nav_progress_eps=120,
     stage_ready_radius=950, stage_near_radius=700,
     stage_retry_s=10, remote_door_stall_s=11, stage_max_wait_s=40, stage_min_s=6,
+    -- A genuinely open door can be traversed sooner; closed-door native breach
+    -- keeps the full 6 second staging safeguard.
+    stage_open_min_s=2, stage_progress_max_s=88, stage_member_stall_s=12,
+    stage_member_move_eps=75, stack_precheck_radius=2600,
     breach_max_s=32, breach_settle_s=9, breach_motion_stall_s=17,
     score_replan_s=4, remote_objective_prefer_door=1600,
-    replan_quiet_s=2,
+    replan_quiet_s=1,
     -- Repeated native breach failures are not a navigation timeout. They can
     -- trap RED in an endless two-door ping-pong. Quarantine failed doors with
     -- exponential backoff, while leaving them eligible for later retry.
@@ -1213,25 +1217,26 @@ end
 SWAT_AUTOPILOT_153_ROLES.role_position_status=function(ctx,which,target)
     if not target then return 0,0,nil end
     local members=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,which) or (ctx.swats or {})
-    local total,within,nearest=0,0,math.huge
+    local total,within,nearest,farthest=0,0,math.huge,0
     for _,sw in ipairs(members) do
         local p=loc(sw.pawn)
         if p then
             total=total+1
             local d=dist(p,target)
             if d<nearest then nearest=d end
+            if d>farthest then farthest=d end
             if d<=SWAT_AUTOPILOT_SWEEP_CFG.stage_ready_radius then within=within+1 end
         end
     end
-    return total,within,(nearest<math.huge and nearest or nil)
+    return total,within,(nearest<math.huge and nearest or nil),farthest
 end
 
 SWAT_AUTOPILOT_153_ROLES.door_stage_ready=function(ctx,role,point)
-    local total,within,nearest=SWAT_AUTOPILOT_153_ROLES.role_position_status(ctx,role,point)
+    local total,within,nearest,farthest=SWAT_AUTOPILOT_153_ROLES.role_position_status(ctx,role,point)
     -- Require the whole surviving element (normally 2 members) within
     -- the staging radius, and at least one member close enough to the door.
     return total>0 and within>=math.min(2,total)
-        and nearest~=nil and nearest<=SWAT_AUTOPILOT_SWEEP_CFG.stage_near_radius,total,within,nearest
+        and nearest~=nil and nearest<=SWAT_AUTOPILOT_SWEEP_CFG.stage_near_radius,total,within,nearest,farthest
 end
 
 local function command_origin(ctx,which)
@@ -1416,7 +1421,8 @@ function SWAT_AUTOPILOT_1510_RECOVERY.defer_door(ctx,task,t,reason)
     local n=(before and before.n or 0)+1
     local cfg=SWAT_AUTOPILOT_SWEEP_CFG
     local backoff=math.min(cfg.door_failure_max_s,cfg.door_failure_base_s*2^math.min(n-1,4))
-    ctx.smart_door_failures[task.id]={n=n,t=t,retry_at=t+backoff,reason=reason}
+    ctx.smart_door_failures[task.id]={n=n,t=t,retry_at=t+backoff,reason=reason,
+        was_open=valid(task.obj) and door_open(task.obj) or false}
     smartlog(string.format('[RECOVERY][DOOR_QUARANTINE] %s fail=%d reason=%s retry_after=%.0fs; no fake clear',
         tostring(task.label),n,tostring(reason),backoff))
     return backoff
@@ -1455,6 +1461,21 @@ SWAT_AUTOPILOT_153_ROLES.door_commandable=function(door,front)
     return true
 end
 
+local function stackup_precheck(ctx,door,id,near,front,d,t)
+    if d>SWAT_AUTOPILOT_SWEEP_CFG.stack_precheck_radius or door_open(door) then return false end
+    ctx.smart_stack_cache=ctx.smart_stack_cache or {}
+    local key=id..(front and ':F' or ':B')
+    local cached=ctx.smart_stack_cache[key]
+    if not cached or t>=cached.until_t then
+        local ok,disabled=pcall(function() return door:IsStackUpDisabled(near) end)
+        -- Only a DEFINITIVE true result excludes this door. Failed reflection
+        -- is not evidence that it is unreachable; the staging guard remains.
+        cached={disabled=(ok and disabled==true),until_t=t+((ok and disabled==true) and 18 or 6)}
+        ctx.smart_stack_cache[key]=cached
+    end
+    return cached.disabled
+end
+
 local function closest_room(ctx, origin, t, avoid_slot)
     -- Enumerate ALL loaded Door actors, cache per mission to bound UE scans.
     if not ctx.smart_doors or t-(ctx.smart_doors_t or -1e9)>=SWAT_AUTOPILOT_SWEEP_CFG.door_cache_s then
@@ -1483,20 +1504,36 @@ local function closest_room(ctx, origin, t, avoid_slot)
                 -- second-floor objective must remain available when ground
                 -- floor work is done.
                 local can=SWAT_AUTOPILOT_153_ROLES.door_commandable(door,front)
+                local is_open=door_open(door)
                 local is_glow=glow_marked(ctx,far)
                 local is_visited=ctx.smart_visited[item.id]
                 local can_retry=attempts_ok(ctx,item.id,t)
-                if not can then stats.disabled=stats.disabled+1
+                local failed=ctx.smart_door_failures and ctx.smart_door_failures[item.id]
+                -- A door that CHANGED from shut to open is a new route.
+                -- Allow immediate safe open-door traversal even if its previous
+                -- closed-side stack-up attempt is cooling down.
+                if not can_retry and is_open and failed and failed.was_open==false
+                    and t-(failed.t or t)>=7 then can_retry=true end
+                local blocked_stack=(can and not is_glow and not is_visited and can_retry)
+                    and stackup_precheck(ctx,door,item.id,near,front,d,t) or false
+                if blocked_stack and t-(ctx.smart_precheck_log_t or -1e9)>=14 then
+                    ctx.smart_precheck_log_t=t
+                    smartlog('[FAST][PRECHECK_SKIP] native stack-up disabled before RED travel: '..tostring(item.short))
+                end
+                if not can or blocked_stack then stats.disabled=stats.disabled+1
                 elseif is_glow then stats.glow=stats.glow+1
                 elseif is_visited then stats.visited=stats.visited+1
                 elseif not can_retry then stats.cooldown=stats.cooldown+1
                 else stats.eligible=stats.eligible+1 end
-                if can and not claimed and not is_glow and not is_visited and can_retry then
+                if can and not blocked_stack and not claimed and not is_glow and not is_visited and can_retry then
                     local non_main=false
                     pcall(function() non_main=door:IsNonMainSubdoor()==true end)
                     if not non_main then
                         local floor_delta=math.abs(origin.Z-near.Z)
+                        -- Prefer an already open nearby route when distances are
+                        -- comparable. This is NOT a hard global range cap.
                         local score=d + (floor_delta>SMART_FLOOR_HEIGHT and floor_delta*1.5 or 0)
+                            - (is_open and 300 or 0)
                         if not best_d or score<best_d then
                             best={kind="door",obj=door,id=item.id,pos=near,far=far,front=front,label=item.short}
                             best_d=score
@@ -1536,6 +1573,41 @@ end
 local function record_attempt(ctx,item,t)
     local prev=ctx.smart_attempts[item.id]
     ctx.smart_attempts[item.id]={n=(prev and prev.n or 0)+1,t=t}
+end
+
+-- Observe each assigned member, not the arithmetic centre of the squad.
+-- Two pawns walking in opposite directions can have a stationary average.
+-- Only a MEMBER that is outside staging range and has personally stopped
+-- moving counts as a straggler. No extra native hooks are installed.
+SWAT_AUTOPILOT_1511_FAST={}
+function SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,role,task,t)
+    local members=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,role) or (ctx.swats or {})
+    task.stage_member_samples=task.stage_member_samples or {}
+    local stationary,observed,moving=0,0,0
+    local cfg=SWAT_AUTOPILOT_SWEEP_CFG
+    for i,sw in ipairs(members) do
+        local p=loc(sw.pawn)
+        if p then
+            observed=observed+1
+            local prev=task.stage_member_samples[i]
+            if not prev then
+                prev={pos=p,motion_t=t}
+                task.stage_member_samples[i]=prev
+            elseif dist(p,prev.pos)>=cfg.stage_member_move_eps then
+                prev.pos=p
+                prev.motion_t=t
+                task.last_member_motion_t=t
+            end
+            local target_dist=dist(p,task.pos)
+            if target_dist>cfg.stage_ready_radius
+                and t-(prev.motion_t or task.t)>=cfg.stage_member_stall_s then
+                stationary=stationary+1
+            elseif target_dist>cfg.stage_ready_radius then
+                moving=moving+1
+            end
+        end
+    end
+    return stationary,observed,moving
 end
 
 local function issue_task(ctx,item,t,score,team,slot_name)
@@ -1586,6 +1658,10 @@ local function issue_task(ctx,item,t,score,team,slot_name)
     ctx[slot_name]={kind=item.kind,id=item.id,obj=item.obj,t=t,pos=item.pos,far=item.far,front=item.front,
                     step=step,team=team,ec=score.ec,rc=score.rc,label=item.label,timeout=timeout,
                     last_motion_pos=origin,last_motion_t=t,initial_dist=initial_dist}
+    if step=='approach' then
+        SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,owner_role,ctx[slot_name],t)
+        ctx[slot_name].last_member_motion_t=t
+    end
     if initial_dist>SMART_RANGE then
         smartlog(string.format("[GLOBAL] %s task distance=%.0f UE units; timeout=%.0f s; no range cap",
             owner_role,initial_dist,timeout))
@@ -1642,7 +1718,10 @@ local function current_task_result(ctx,t,score,slot_name)
         if total==0 then
             return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,"team membership lost")
         end
-        if ready and t-task.t>=SWAT_AUTOPILOT_SWEEP_CFG.stage_min_s then
+        local open_now=door_open(task.obj)
+        local stage_min=open_now and SWAT_AUTOPILOT_SWEEP_CFG.stage_open_min_s
+            or SWAT_AUTOPILOT_SWEEP_CFG.stage_min_s
+        if ready and t-task.t>=stage_min then
             if not SWAT_AUTOPILOT_153_ROLES.door_commandable(task.obj,task.front) then
                 return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,"door became non-commandable")
             end
@@ -1683,27 +1762,41 @@ local function current_task_result(ctx,t,score,slot_name)
                 owner_role,total,within,task.label))
             return true
         end
-        local origin=command_origin(ctx,owner_role)
-        if origin and task.last_motion_pos and dist(origin,task.last_motion_pos)>=SWAT_AUTOPILOT_SWEEP_CFG.nav_progress_eps then
-            task.last_motion_pos=origin
-            task.last_motion_t=t
+        -- Use actual movement by each RED/BLUE member. The average position
+        -- can remain static while pawns walk in opposite directions.
+        local stationary,observed,moving=SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,owner_role,task,t)
+        local motion_idle=t-(task.last_member_motion_t or task.t)
+        local age=t-task.t
+        -- If ONE required teammate has stopped outside the staging radius,
+        -- issuing a breach is impossible; rotate to another door promptly.
+        if observed>0 and stationary>0 and age>=SWAT_AUTOPILOT_SWEEP_CFG.stage_member_stall_s then
+            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,
+                '[FAST] required team member stationary outside staging range')
         end
-        local motion_idle=t-(task.last_motion_t or task.t)
-        -- A remote door behind an unopened barrier often produces ZERO
-        -- native motion. Immediately rotate to another frontier after a short
-        -- no-motion test rather than ordering the same impossible path again.
         if task.initial_dist and task.initial_dist>1100
-           and motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.remote_door_stall_s then
-            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,'remote door no-path/no-motion')
+            and motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.remote_door_stall_s then
+            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,
+                '[FAST] remote door no member movement')
         end
         if motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.stage_retry_s and not task.move_retried then
             task.move_retried=true
             local ok=own_order(function() ctx.mgr:GiveMoveCommand(task.team,task.pos) end)
-            smartlog(string.format("[STAGE] %s not moving, move reissued=%s door=%s nearest=%.0f",
-                owner_role,tostring(ok),task.label,nearest or -1))
+            smartlog(string.format('[FAST] one safe move retry=%s door=%s near=%d/%d closest=%.0f',
+                tostring(ok),task.label,within,total,nearest or -1))
         end
-        if motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.nav_stall_s or t-task.t>=math.min(task.timeout,SWAT_AUTOPILOT_SWEEP_CFG.stage_max_wait_s) then
-            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,"approach stalled/no arrival")
+        local deadline=math.min(task.timeout,SWAT_AUTOPILOT_SWEEP_CFG.stage_max_wait_s)
+        local still_moving=(observed>0 and stationary==0
+            and motion_idle<SWAT_AUTOPILOT_SWEEP_CFG.stage_member_stall_s)
+        -- Keep a real cross-floor/long-route march going (max 88s), but
+        -- never prolong an idle task just to satisfy the old fixed 40s wait.
+        if age>=deadline and still_moving and age<SWAT_AUTOPILOT_SWEEP_CFG.stage_progress_max_s then
+            if t-(task.progress_log_t or task.t)>=12 then
+                task.progress_log_t=t
+                smartlog(string.format('[FAST][MOVING] %s approaching %s members=%d/%d moving=%d; safely extending active travel',
+                    owner_role,task.label,within,total,moving))
+            end
+        elseif motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.nav_stall_s or age>=deadline then
+            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,'approach stalled/no arrival')
         end
         if t-(task.last_stage_log or task.t)>=12 then
             task.last_stage_log=t
