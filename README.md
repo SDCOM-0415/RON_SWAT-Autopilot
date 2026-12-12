@@ -38,9 +38,17 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 ## 版本、历史与验证
 
 - `Scripts/main.lua` 是最新维护源码（v1.5.11）。
-- `history/v1.0/main.lua` 到 `history/v1.5.11/main.lua` 保留每一版本的实际 Lua 源码；还原了两个 v1.0 调试变体。
-- `CHANGELOG.md` 列出每次迭代的核心变动；Git 提交按版本顺序导入，**导入的提交时间不是当年的开发日期**。
+- **所有历史源码只通过 Git commit 保存**：自 v1.0 起，每次迭代都在同一个 `Scripts/main.lua` 路径提交修改；原先重复存储的 `history/` 目录已从当前分支删除。两个 v1.0 调试变体也有各自的提交。
+- 可以在 GitHub 查看 [该脚本的提交历史](https://github.com/SDCOM-0415/RON_SWAT-Autopilot/commits/main/Scripts/main.lua)，选择任意提交查看当时的源码；无需在仓库里建立版本副本。
+- `CHANGELOG.md` 列出每次迭代的核心变动；提交按版本顺序导入，**导入的提交时间不是当年的开发日期**。
 - `AGENTS.md` 是 AI 协作、原生接口安全、版本发布和回归检查规则。
+
+通过 Git 读取旧版源码（只查看，不改变工作区）：
+
+~~~bash
+git log --oneline -- Scripts/main.lua
+git show <commit-sha>:Scripts/main.lua
+~~~
 
 Lua 5.4 静态语法检查（有安装 `luac` 时）：
 

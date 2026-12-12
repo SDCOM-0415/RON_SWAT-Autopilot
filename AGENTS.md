@@ -17,13 +17,12 @@
 | --- | --- |
 | `Scripts/main.lua` | 当前维护主线；F8 模式、原生 Hook、红蓝队调度、任务状态机和 DamageTracker |
 | `enabled.txt` | UE4SS Mod 启用标记 |
-| `history/v*/main.lua` | 按版本还原的原始历史 Lua 快照，**只读** |
-| `history/v1.0-debug/` 和 `history/v1.0-nearestdoor/` | 1.0 时期保留的不同调试阶段 |
+| `git log -- Scripts/main.lua` | **唯一的历史源码记录机制**：每个版本独立 commit，对同一个文件逐次修改；包含 1.0 时期的两个调试阶段 |
 | `README.md` | 中文安装、模式、来源、已知限制 |
 | `CHANGELOG.md` | 真实历史版本对应的修改与验证状态 |
 | `AGENTS.md` | 本工作约定 |
 
-历史提交是从当时保存的版本包按顺序**重新导入**，本次 Git commit 的日期不是原版源码的最初开发日期。禁止伪造旧提交时间或将重新构建版本说成原作者原版发行包。
+历史提交是从当时保存的版本包按顺序**重新导入**，本次 Git commit 的日期不是原版源码的最初开发日期。禁止伪造旧提交时间或将重新构建版本说成原作者原版发行包。**不要建立 `history/v*/main.lua`、`old/`、`versions/` 等冗余历史源码目录；版本迭代应直接修改 `Scripts/main.lua` 并提交一次独立 Git commit。** 旧版可通过 `git show <commit-sha>:Scripts/main.lua` 恢复或查阅。
 
 ## 四模式的已约定行为
 
@@ -74,8 +73,8 @@
 
 ## Git 历史、版本与发布
 
-- `main` 是最新维护分支；历史提交和 `history/` 快照保持真实且不可随意修改。未经所有者明确许可，不强推、不覆盖旧版本、不移动已经发布的 Tag。
-- 每次修复独立 commit，提交说明对应实际改动；`CHANGELOG.md` 同步记录问题、解决方案、测试证据及限制；必要时补 README。
+- `main` 始终只保存当前维护版本的 `Scripts/main.lua`；所有旧版本通过同一路径的 Git commit 历史查阅，**不在工作树中保存版本副本**。未经所有者明确许可，不强推、不重写已有提交或移动已经发布的 Tag。
+- 每次修复独立 commit，直接更新 `Scripts/main.lua`；提交说明对应实际改动；`CHANGELOG.md` 同步记录问题、解决方案、测试证据及限制；必要时补 README。对比历史使用 `git diff <old> <new> -- Scripts/main.lua`，回看版本使用 `git show <sha>:Scripts/main.lua`，不要复制 Lua 文件充当版本管理。
 - 更新版本号时同步 `Scripts/main.lua` 文件头、README、CHANGELOG 和构建/发布文件名，不允许只重命名 ZIP。
 - 发布和再分发前核查 Nexus 原作者的具体许可条件；**GitHub 公开可读不等于代码自动以开源许可证授权**。
 - 当前项目未经所有者决定不自行添加 `LICENSE`、自动发布 Release 或开放无约束再分发承诺。

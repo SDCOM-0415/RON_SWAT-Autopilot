@@ -28,8 +28,8 @@
 
 ## 历史归档规则
 
-- 主线 `Scripts/main.lua` 按版本逐次提交；`history/v*/main.lua` 是每次提取的原始 Lua 快照。
-- v1.0 阶段的 `v1.0-debug` 和 `v1.0-nearestdoor` 分别保留快照，不伪称是正式版本。
+- 主线 `Scripts/main.lua` 按版本**逐次修改、逐次提交**；**Git commit 是唯一的历史源码存档**，当前分支不再维护 `history/v*/main.lua` 文件夹。
+- v1.0 阶段的 `v1.0-debug` 和 `v1.0-nearestdoor` 分别有独立历史提交，不伪称是正式版本。
 - 每个修复的 Git commit 仅记录已知改动；原生 DLL 崩溃、地图 NavMesh 故障及游戏运行行为仍须独立实测。
-- 后续修改新增独立 commit 并在本文记录“问题、方案、验证等级和已知限制”；不要覆写历史源文件。
+- 后续修改新增独立 commit 并在本文记录“问题、方案、验证等级和已知限制”；不要重写既有 Git 提交历史。可使用 `git log --oneline -- Scripts/main.lua`、`git show <sha>:Scripts/main.lua` 查看历史版本。
 - **授权待核实**：保留 Nexus 原作者来源，不擅自声明本仓库以 MIT/GPL 或其他开源许可证授权。
