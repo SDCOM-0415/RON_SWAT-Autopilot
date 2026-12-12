@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.8 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.9 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.8-safe-damage-escort-protection"
+local MOD_VERSION = "1.5.9-dynamic-escort-frontier-sweep"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -65,10 +65,12 @@ local SMART_ACTIVITY_GRACE_S = 4     -- do not override an arrest, evidence or b
 local SMART_RANGE = 3000           -- local-range threshold is used ONLY for logging, never for filtering
 SWAT_AUTOPILOT_SWEEP_CFG={
     door_cache_s=15, retry_backoff_s=42, travel_speed=260,
-    travel_max_s=160, nav_stall_s=26, nav_progress_eps=120,
+    travel_max_s=160, nav_stall_s=18, nav_progress_eps=120,
     stage_ready_radius=950, stage_near_radius=700,
-    stage_retry_s=13, stage_max_wait_s=52, stage_min_s=8,
-    breach_max_s=44, breach_settle_s=14, replan_quiet_s=4
+    stage_retry_s=10, remote_door_stall_s=11, stage_max_wait_s=40, stage_min_s=6,
+    breach_max_s=32, breach_settle_s=9, breach_motion_stall_s=17,
+    score_replan_s=4, remote_objective_prefer_door=1600,
+    replan_quiet_s=2
 }
 SWAT_AUTOPILOT_SAFE_HOOK_PROFILE=true -- reduce native hook surface during crash isolation
 local SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick
@@ -135,8 +137,8 @@ local TEAM_RED, TEAM_BLUE = nil, nil
 local roles_checked = false
 local own_command_depth = 0
 local GUARD_TASK_RADIUS = 780       -- only safe people/evidence close to the captain
-local GUARD_REJOIN_RADIUS = 700     -- do not let the entire escort team wander away
-local GUARD_REISSUE_S = 18         -- throttles rejoin commands
+local GUARD_REJOIN_RADIUS = 700     -- follow if either BLUE operator lags behind
+local GUARD_REISSUE_S = 6          -- escort orders refresh only if captain/team drift; avoid static cover
 local GUARD_SCAN_S = 6
 local GUARD_TASK_COOLDOWN_S = 5
 local function split_roles() return type(TEAM_RED)=="number" and type(TEAM_BLUE)=="number" and TEAM_RED~=TEAM_BLUE end
@@ -1612,6 +1614,13 @@ local function current_task_result(ctx,t,score,slot_name)
             task.last_motion_t=t
         end
         local motion_idle=t-(task.last_motion_t or task.t)
+        -- A remote door behind an unopened barrier often produces ZERO
+        -- native motion. Immediately rotate to another frontier after a short
+        -- no-motion test rather than ordering the same impossible path again.
+        if task.initial_dist and task.initial_dist>1100
+           and motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.remote_door_stall_s then
+            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,'remote door no-path/no-motion')
+        end
         if motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.stage_retry_s and not task.move_retried then
             task.move_retried=true
             local ok=own_order(function() ctx.mgr:GiveMoveCommand(task.team,task.pos) end)
@@ -1645,6 +1654,36 @@ local function current_task_result(ctx,t,score,slot_name)
         ctx[slot_name]=nil
         return false
     end
+    -- Score advancement is NOT actor-level proof, but must not hold the entire
+    -- team hostage to a stale actor wrapper. Reschedule, never mark completed.
+    local score_kind=(task.kind=='evidence' and 'evidence') or (task.kind=='report' and 'report') or nil
+    if score_kind then
+        local done_count=(score_kind=='evidence' and score.ec) or score.rc
+        local total_count=(score_kind=='evidence' and score.et) or score.rt
+        local base_count=(score_kind=='evidence' and task.ec) or task.rc
+        local fully_done=(type(done_count)=='number' and type(total_count)=='number'
+            and total_count>0 and done_count>=total_count)
+        local progressed=(type(done_count)=='number' and type(base_count)=='number' and done_count>base_count)
+        if fully_done then
+            smartlog('[SCORE_REPLAN] all '..score_kind..' scored ('..done_count..'/'..total_count..'); releasing stale target, NOT actor-confirmed: '..tostring(task.label))
+            local a=ctx.smart_attempts and ctx.smart_attempts[task.id]
+            if a then a.t=t end
+            ctx[slot_name]=nil
+            ctx[(slot_name=='guard_task') and 'blue_replan_after' or 'red_replan_after']=t+1
+            return false
+        end
+        if progressed then
+            task.score_change_t=task.score_change_t or t
+            if t-task.score_change_t>=SWAT_AUTOPILOT_SWEEP_CFG.score_replan_s then
+                local a=ctx.smart_attempts and ctx.smart_attempts[task.id]
+                if a then a.t=t+9 end -- temporary pause; not permanently resolved
+                smartlog('[SCORE_REPLAN] '..score_kind..' count advanced but actor unconfirmed; revisit later: '..tostring(task.label))
+                ctx[slot_name]=nil
+                ctx[(slot_name=='guard_task') and 'blue_replan_after' or 'red_replan_after']=t+1
+                return false
+            end
+        end
+    end
     local report_change=score.rc and task.rc and score.rc>task.rc
     local evidence_change=score.ec and task.ec and score.ec>task.ec
     if (report_change or evidence_change) and not task.score_change_logged then
@@ -1668,13 +1707,34 @@ local function current_task_result(ctx,t,score,slot_name)
             local candidates=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,owner_role) or ctx.swats
             for _,s in ipairs(candidates) do
                 local p=loc(s.pawn)
-                if p and dist(p,task.far)<=SMART_ARRIVAL_RANGE then
+                local crossed=false
+                if p and task.pos and task.far then
+                    local vx,vy,vz=task.far.X-task.pos.X,task.far.Y-task.pos.Y,task.far.Z-task.pos.Z
+                    local mx,my,mz=(task.far.X+task.pos.X)*0.5,(task.far.Y+task.pos.Y)*0.5,(task.far.Z+task.pos.Z)*0.5
+                    local dot=(p.X-mx)*vx+(p.Y-my)*vy+(p.Z-mz)*vz
+                    crossed=(dot>0 and dist(p,task.far)<=1800)
+                end
+                if p and (dist(p,task.far)<=SMART_ARRIVAL_RANGE or crossed) then
                     ctx.smart_visited[task.id]=true
-                    smartlog("[STAGE] door far side reached by assigned "..owner_role.." team (NOT proof room cleared): "..task.label)
+                    smartlog("[STAGE] assigned "..owner_role.." crossed door plane/far side (NOT proof room cleared): "..task.label)
                     ctx[(slot_name=="guard_task") and "blue_replan_after" or "red_replan_after"]=t+SWAT_AUTOPILOT_SWEEP_CFG.replan_quiet_s
                     ctx[slot_name]=nil
                     return false
                 end
+            end
+        end
+    end
+    -- Breach may be accepted by Lua but rejected by the native AI planner.
+    -- Avoid a 44-second silent wait if the element has stopped moving after
+    -- the door interaction settles. Do not claim success or room clearance.
+    if task.kind=='door' and task.step=='breach' and t-task.t>=SWAT_AUTOPILOT_SWEEP_CFG.breach_settle_s then
+        local role=slot_name=='guard_task' and 'blue' or 'red'
+        local origin=command_origin(ctx,role)
+        if origin and task.last_motion_pos then
+            if dist(origin,task.last_motion_pos)>=SWAT_AUTOPILOT_SWEEP_CFG.nav_progress_eps then
+                task.last_motion_pos=origin; task.last_motion_t=t
+            elseif t-(task.last_motion_t or task.t)>=SWAT_AUTOPILOT_SWEEP_CFG.breach_motion_stall_s then
+                return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,'breach accepted but team stalled')
             end
         end
     end
@@ -1742,8 +1802,23 @@ smart_dispatch=function(ctx,t,idle)
         -- under game ROE; this mod never directly orders a lethal shot.
         -- Clearing doors is an auxiliary action for reaching/discovering more
         -- reportable persons and evidence.
-        target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task")
-        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task") end
+        target=(score.rp~=0) and closest_target(ctx,origin,ctx.smart_people,t,"guard_task") or nil
+        if not target and score.ep~=0 then
+            target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task")
+        end
+        -- Long-distance items are not made ineligible. They are deferred in
+        -- favour of a nearer safe doorway, because a weapon behind a locked
+        -- room has no traversable path even if Euclidean distance is short.
+        if target and target.kind~='door' and dist(origin,target.pos)>SWAT_AUTOPILOT_SWEEP_CFG.remote_objective_prefer_door then
+            local doorway=closest_room(ctx,origin,t,"guard_task")
+            if doorway and dist(origin,doorway.pos)+300<dist(origin,target.pos) then
+                if t-(ctx.red_frontier_log_t or -1e9)>15 then
+                    ctx.red_frontier_log_t=t
+                    smartlog('[FRONTIER] remote '..target.kind..' deferred behind closer doorway '..doorway.label)
+                end
+                target=doorway
+            end
+        end
         if not target then target=closest_room(ctx,origin,t,"guard_task") end
         if mode==MODE_DEFAULT and target and target.kind=='door' and dist(origin,target.pos)>SMART_RANGE then
             if t-(ctx.red_extended_log_t or -1e9)>=25 then
@@ -1758,8 +1833,8 @@ smart_dispatch=function(ctx,t,idle)
     else
         -- RED/BLUE team enum unavailable: dispatch through GOLD only once.
         -- No guessed team IDs and no second simultaneous BLUE command.
-        target=closest_target(ctx,origin,ctx.smart_people,t)
-        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
+        target=(score.rp~=0) and closest_target(ctx,origin,ctx.smart_people,t) or nil
+        if not target and score.ep~=0 then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
         if not target then target=closest_room(ctx,origin,t) end
         if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
             target=probe_nearby(ctx,origin,t)
@@ -1795,8 +1870,12 @@ local function blue_auto_dispatch(ctx,t)
     if t<(ctx.blue_replan_after or -1e9) then return false end
     local origin=command_origin(ctx,"blue")
     if not origin then return false end
-    local target=closest_target(ctx,origin,ctx.smart_people,t,"smart_task")
-    if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"smart_task") end
+    local target=(score.rp~=0) and closest_target(ctx,origin,ctx.smart_people,t,"smart_task") or nil
+    if not target and score.ep~=0 then target=closest_target(ctx,origin,ctx.smart_evidence,t,"smart_task") end
+    if target and target.kind~='door' and dist(origin,target.pos)>SWAT_AUTOPILOT_SWEEP_CFG.remote_objective_prefer_door then
+        local doorway=closest_room(ctx,origin,t,"smart_task")
+        if doorway and dist(origin,doorway.pos)+300<dist(origin,target.pos) then target=doorway end
+    end
     if not target then target=closest_room(ctx,origin,t,"smart_task") end
     if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
         target=probe_nearby(ctx,origin,t)
@@ -1915,31 +1994,38 @@ local function is_guard_clearly_busy(ctx,t)
     -- task ownership/cooldown are safer than a global last-activity lock.
     return t-((ctx.team_activity_t or {}).blue or -1e9)<SMART_ACTIVITY_GRACE_S
 end
-local function guard_rejoin(ctx,t)
-    if role_blocked(ctx,"blue") or not split_roles() then return false end
-    if ctx.guard_task then return false end
-    if is_guard_clearly_busy(ctx,t) then return false end
-    if t-(ctx.guard_last_order or -1e9)<GUARD_REISSUE_S then return false end
-    local player_pos=loc(ctx.pc.Pawn)
-    if not player_pos then return false end
+local function guard_rejoin(ctx,t,protective)
+    if role_blocked(ctx,'blue') or not split_roles() then return false end
+    if ctx.guard_task and not protective then return false end
+    if is_guard_clearly_busy(ctx,t) and not protective then return false end
+    local player_pos=valid(ctx.pc) and loc(ctx.pc.Pawn) or nil
+    if not player_pos or not valid(ctx.mgr) then return false end
     local blue=team_guard()
     if not blue then return false end
-    -- Fall-In is the game's natural cover behaviour; do not fabricate a leader.
-    local nearby=0
-    local blue_members=SWAT_AUTOPILOT_153_ROLES.team_members(ctx,"blue")
-    local candidates=(#blue_members>0) and blue_members or (ctx.swats or {})
-    for _,sw in ipairs(candidates) do
+    local members=SWAT_AUTOPILOT_153_ROLES.team_members(ctx,'blue')
+    if #members==0 then return false end
+    local nearby,faraway=0,0
+    for _,sw in ipairs(members) do
         local p=loc(sw.pawn)
-        if p and dist(p,player_pos)<=GUARD_REJOIN_RADIUS then nearby=nearby+1 end
+        if p then
+            local d=dist(p,player_pos)
+            if d<=GUARD_REJOIN_RADIUS then nearby=nearby+1 end
+            if d>GUARD_REJOIN_RADIUS then faraway=faraway+1 end
+        end
     end
-    -- If two officers already occupy the captain's vicinity, avoid issuing
-    -- needless follow orders that may break their cover/engagement behaviour.
-    if ctx.guard_last_order and nearby>=2 then return false end
+    local elapsed=t-(ctx.guard_last_order or -1e9)
+    local moved=ctx.guard_last_anchor and dist(player_pos,ctx.guard_last_anchor) or math.huge
+    -- Do not keep a static 'nearby >= 2' latch forever. Re-follow when the
+    -- leader moves or any BLUE soldier drifts beyond escort radius.
+    local needs_follow=(not ctx.guard_last_order) or faraway>0 or moved>=300
+    if not needs_follow then return false end
+    local interval=protective and 4 or GUARD_REISSUE_S
+    if elapsed<interval then return false end
     local ok,err=false,nil
-    for _,method in ipairs({"GiveFallInCommand","GiveFallinCommand"}) do
+    for _,method in ipairs({'GiveFallInCommand','GiveFallinCommand'}) do
         ok,err=own_order(function()
             local fn=ctx.mgr[method]
-            if not fn then error("native fall-in unavailable") end
+            if not fn then error('native fall-in unavailable') end
             fn(ctx.mgr,blue,0)
         end)
         if ok then break end
@@ -1948,10 +2034,12 @@ local function guard_rejoin(ctx,t)
         ok,err=own_order(function() ctx.mgr:GiveMoveCommand(blue,player_pos) end)
     end
     ctx.guard_last_order=t
+    ctx.guard_last_anchor={X=player_pos.X,Y=player_pos.Y,Z=player_pos.Z}
     if ok then
-        smartlog("[BLUE] escort/rejoin ordered using game command; teammate AI remains in charge of cover")
+        smartlog(protective and '[BLUE][DYNAMIC] moving escort while protecting captain (native ROE handles threats)'
+            or '[BLUE][DYNAMIC] escort refreshed after captain/element drift')
     else
-        smartlog("[BLUE] rejoin unavailable: "..tostring(err))
+        smartlog('[BLUE] dynamic follow unavailable: '..tostring(err))
     end
     return ok
 end
@@ -2029,6 +2117,7 @@ function SWAT_AUTOPILOT_158_GUARD.blue_find_attacker_tracking_captain(ctx,player
     return nil
 end
 
+SWAT_AUTOPILOT_158_GUARD.HOLD_S=8
 function SWAT_AUTOPILOT_158_GUARD.blue_protect_captain(ctx,t)
     if not (enabled and mode==MODE_DEFAULT and split_roles() and ctx.auto_on
         and ctx.phase=='auto' and valid(ctx.pc) and valid(ctx.pc.Pawn) and valid(ctx.mgr)) then return false end
@@ -2038,51 +2127,31 @@ function SWAT_AUTOPILOT_158_GUARD.blue_protect_captain(ctx,t)
     ctx.blue_guard_scan_t=t
     local hit=SWAT_AUTOPILOT_158_GUARD.blue_recent_damage(ctx,t)
     if hit then
+        local was_protecting=(ctx.blue_protect_until or -1e9)>t
         ctx.blue_protect_until=t+SWAT_AUTOPILOT_158_GUARD.HOLD_S
-        ctx.guard_task=nil -- protection takes precedence over evidence/search
+        ctx.guard_task=nil
         ctx.manual_locks=ctx.manual_locks or {}
         if ctx.manual_locks.blue or ctx.blue_manual then
             ctx.manual_locks.blue=nil; ctx.blue_manual=nil
-            log('[BLUE][PROTECT] captain under fire; interrupting BLUE manual command')
+            log('[BLUE][PROTECT] captain hit, interrupt BLUE manual work')
         end
-        if t-(ctx.blue_protect_last_order or -1e9)>=SWAT_AUTOPILOT_158_GUARD.REISSUE_S then
-            local player_pos=loc(ctx.pc.Pawn)
-            if player_pos then
-                local attacker=SWAT_AUTOPILOT_158_GUARD.blue_find_attacker_tracking_captain(ctx,player_pos)
-                local coverpos=player_pos
-                if attacker and attacker.pos then
-                    -- Keep BLUE close to the captain rather than chase a distant suspect.
-                    local d=dist(player_pos,attacker.pos)
-                    if d>1 then
-                        local k=math.min(SWAT_AUTOPILOT_158_GUARD.COVER_OFFSET,d*0.45)/d
-                        coverpos={X=player_pos.X+(attacker.pos.X-player_pos.X)*k,
-                            Y=player_pos.Y+(attacker.pos.Y-player_pos.Y)*k,
-                            Z=player_pos.Z}
-                    end
-                end
-                local ok,err=own_order(function()
-                    ctx.mgr:GiveCoverAreaCommand(team_guard(),coverpos)
-                end)
-                ctx.blue_protect_last_order=t
-                ctx.guard_last_order=t
-                if ok then
-                    log('[BLUE][PROTECT] captain hit; BLUE covering captain'
-                        ..(attacker and ('; suspect tracking captain='..attacker.label) or '; attacker not confirmed')
-                        ..'; native AI owns surrender/engagement ROE')
-                else
-                    log('[BLUE][PROTECT][WARN] native cover command failed: '..tostring(err))
-                end
-            end
+        if not was_protecting then
+            -- A static CoverArea order can pin the squad to the old location.
+            -- Clear its anchor once so the next BLUE watchdog tick issues
+            -- a dynamic FallIn order even if officers already look nearby.
+            ctx.guard_last_order=nil; ctx.guard_last_anchor=nil
+        end
+        if not ctx.blue_protect_log_t or t-ctx.blue_protect_log_t>=6 then
+            ctx.blue_protect_log_t=t
+            log('[BLUE][PROTECT] damage detected; BLUE will stay mobile with captain; native AI handles threats and surrender')
         end
     elseif ctx.blue_protect_until and t>=ctx.blue_protect_until then
         ctx.blue_protect_until=nil
-        ctx.guard_last_order=nil -- allow immediate fall-in after protection
         ctx.guard_last_scan=nil
-        log('[BLUE][PROTECT] threat grace ended; BLUE resumes captain escort then nearby objectives')
+        log('[BLUE][PROTECT] protection grace ended; dynamic escort and nearby objectives resumed')
     end
     return (ctx.blue_protect_until or -1e9)>t
 end
-
 local function guard_dispatch(ctx,t)
     if not enabled or not split_roles() or role_blocked(ctx,"blue") then return false end
     if not ctx or not ctx.auto_on or ctx.phase~="auto" then return false end
@@ -2092,6 +2161,19 @@ local function guard_dispatch(ctx,t)
     ctx.smart_visited=ctx.smart_visited or {}
     local player_pos=loc(ctx.pc.Pawn)
     if not player_pos then return false end
+    if ctx.guard_task then
+        local behind=0
+        for _,sw in ipairs(SWAT_AUTOPILOT_153_ROLES.team_members(ctx,'blue')) do
+            local p=loc(sw.pawn)
+            if p and dist(p,player_pos)>1100 then behind=behind+1 end
+        end
+        if behind>0 then
+            smartlog('[BLUE][DYNAMIC] captain moved away; interrupting nearby aftermath to resume escort')
+            ctx.guard_task=nil
+            ctx.guard_last_order=nil
+            return guard_rejoin(ctx,t,true)
+        end
+    end
     -- Keep captain as priority even while processing evidence: do not
     -- send BLUE far across the level just to satisfy global score counts.
     local score=score_snapshot(ctx)
@@ -2112,7 +2194,8 @@ local function guard_dispatch(ctx,t)
         end
         return best
     end
-    local item=safe_local(ctx.smart_people) or safe_local(ctx.smart_evidence)
+    local item=(score.rp~=0 and safe_local(ctx.smart_people) or nil)
+        or (score.ep~=0 and safe_local(ctx.smart_evidence) or nil)
     if item then
         -- Explicitly favour maintaining escort proximity over remote tasks.
         local ok=issue_task(ctx,item,t,score,team_guard(),"guard_task")
@@ -2150,7 +2233,11 @@ local function guard_watch(s,ctx)
         end,debug.traceback)
         if not ok then log('[SCHED][BLUE_LOCK_ERROR] '..tostring(err)) end
     end
-    if enabled and split_roles() and not protecting and not role_blocked(ctx,"blue") then
+    if enabled and split_roles() and protecting then
+        local t=now()
+        local ok,err=xpcall(function() guard_rejoin(ctx,t,true) end,debug.traceback)
+        if not ok then log('[SCHED][BLUE_ESCORT_ERROR] '..tostring(err)) end
+    elseif enabled and split_roles() and not role_blocked(ctx,"blue") then
         local t=now()
         local ok,err=xpcall(function()
             if mode==MODE_DEFAULT then
@@ -2395,6 +2482,8 @@ local function toggle()
         ctx.smart_doors_t=nil
         ctx.guard_last_task=nil
         ctx.guard_last_order=nil
+        ctx.guard_last_anchor=nil
+        ctx.blue_protect_until=nil
         if mode==MODE_OFF then
             if ctx.auto_on then
                 ctx.resume_auto=true
