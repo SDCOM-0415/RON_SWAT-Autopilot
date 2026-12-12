@@ -8,7 +8,7 @@
 - 本仓库 `SDCOM-0415/RON_SWAT-Autopilot` 是基于该原始 Mod 的**后续修改、调试与历史归档仓库**，不得把全部原始代码归功于本仓库，也不得删除原作者署名。
 - 原始作品的 Nexus 页面与本仓库不等同。未核实明确授权前，不自行附加 MIT、GPL 等许可证，不声称原作者授权无限制再分发；任何公开 Release、历史二进制、第三方资产再分发，先核实原作授权及平台规则。
 - 不包含 Ready or Not 游戏原始 `.pak`、游戏 SDK 全量 dump、`.usmap`、第三方插件二进制、个人 Crash Dump 或未脱敏日志。
-- 本项目是非官方的 Ready or Not UE4SS Lua 自动队友调度实验；当前主线 v1.5.15。用户日志环境使用 UE4SS 4.0.0（Git SHA `30afe5ff`）和游戏 UE 5.3.2；其他环境不能视作已验证。
+- 本项目是非官方的 Ready or Not UE4SS Lua 自动队友调度实验；当前主线 v1.5.16。用户日志环境使用 UE4SS 4.0.0（Git SHA `30afe5ff`）和游戏 UE 5.3.2；其他环境不能视作已验证。
 - 文档、安装说明、诊断描述及变更日志优先使用**简体中文**；Lua 标识符沿用已有风格。
 
 ## 代码与历史结构
@@ -23,6 +23,8 @@
 | `AGENTS.md` | 本工作约定 |
 | `docs/CHANGES_IN_GAME_MECHANICS_COMPAT.md` | 第三方 Game Mechanics 兼容审查，不包含原始资产 |
 | `tests/test_game_mechanics_compat.py` | 兼容性静态测试 |
+| `docs/AI_ROUTING_1516.md` | 可证实门穿越的路线记忆、命令反馈、恢复分类与安全限制 |
+| `tests/test_ai_behaviour_1516.py`、`tests/ai_1516_scenarios.lua.tpl` | 提取主线函数的 Lua 5.4 场景模拟与静态守护检查 |
 
 历史提交是从当时保存的版本包按顺序**重新导入**，本次 Git commit 的日期不是原版源码的最初开发日期。禁止伪造旧提交时间或将重新构建版本说成原作者原版发行包。**不要建立 `history/v*/main.lua`、`old/`、`versions/` 等冗余历史源码目录；版本迭代应直接修改 `Scripts/main.lua` 并提交一次独立 Git commit。** 旧版可通过 `git show <commit-sha>:Scripts/main.lua` 恢复或查阅。
 
@@ -63,6 +65,14 @@
 - 禁止写入 SquadLeader、bSquadLeader、SetTeam、KnownEnemies 等阵营、敌友识别或叛变状态；禁止修改评分组和目标完成标志。
 - 具体可报告人员和可收集物品的 Actor 状态优先于全局报告/证物剩余评分；未知目标的广域搜索保留正数剩余分数条件。
 - 修改上述逻辑必须通过 `python -m unittest discover -s tests -p 'test_*.py'` 和 Lua 语法检查。静态检查不等于双 Mod 同局实机验证。
+
+## 队友 AI 路线记忆与原生命令反馈（v1.5.16）
+
+- 详细约束见 [AI 路线记忆与命令反馈](docs/AI_ROUTING_1516.md)。只由真实通过门平面方向判定的记录维护可观测穿越边；禁止从房门坐标相邻、全局分数、命令提交成功猜测房间连通、NavMesh 可通或已清房。
+- 原生 MoveTo/Search/Breach 的活动信号是**观察到有类似活动**，未核实原生请求 ID 前不能归因到刚发出的脚本命令；实际位移和跨门要独立验证。
+- 任何寻路、堆叠或战术宽限必须有硬上限。移动重试只允许一次，且不能在二次重试上叠加新的 18 秒 in-flight 宽限。
+- 交战/掩护/逮捕的超时不计入已开门“真实穿越失败”次数；只有可观察到的穿越停滞才可触发两次失败隔离。未知状态统一标记 `UNKNOWN`，不能断言 NavMesh 不可达。
+- 每次涉及选门/任务反馈/失败分类的改动，运行 `python -m unittest discover -s tests -p 'test_*.py'`，并确保 Lua 5.4 动态场景没有被跳过；保持 Game Mechanics 兼容测试通过。
 
 ## UE4SS Hook、UObject 与崩溃风险
 

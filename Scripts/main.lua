@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.15 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.16 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.15-game-mechanics-coexistence"
+local MOD_VERSION = "1.5.16-observed-frontier-command-feedback"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -74,6 +74,13 @@ SWAT_AUTOPILOT_SWEEP_CFG={
     stage_member_move_eps=75, stage_tactical_stall_s=29,
     stage_retry_grace_s=7, -- one confirmed move retry gets bounded time before FAST abort
     stage_target_gain_eps=160, stage_no_gain_s=52, stage_no_gain_min_age_s=62,
+    -- Observe live native MoveTo before replacing an in-flight path, but cap
+    -- this grace so a silently stuck request cannot stall the planner forever.
+    native_inflight_grace_s=18,
+    -- Observed crossings only: near a recently reached far-side anchor is a
+    -- SOFT preference, never a claimed room connection or NavMesh path.
+    frontier_anchor_near_s=180, frontier_anchor_origin_radius=1500,
+    frontier_anchor_candidate_radius=1100, frontier_max_bonus=260,
     -- Real displacement without net target approach is not proof of route progress.
     -- Evaluate disabled stack-up on all loaded candidates; cache native results.
     stack_precheck_radius=math.huge,
@@ -1426,18 +1433,54 @@ local function attempts_ok(ctx,id,t)
     return t-a.t>=cooldown
 end
 
+-- v1.5.16: reasons are observable symptoms, not invented NavMesh errors.
+-- A busy tactical team must never count as an impassable open door.
+SWAT_AUTOPILOT_1516_FAILURE={}
+function SWAT_AUTOPILOT_1516_FAILURE.classify(reason)
+    local r=tostring(reason or ''):lower()
+    if r:find('tactical',1,true) or r:find('interaction remained busy',1,true) then
+        return 'TACTICAL_BUSY'
+    elseif r:find('stack-up disabled',1,true) or r:find('stackup disabled',1,true) then
+        return 'STACK_DISABLED'
+    elseif r:find('became invalid',1,true) or r:find('non-commandable',1,true)
+        or r:find('membership lost',1,true) or r:find('state unreadable',1,true) then
+        return 'INVALID_STATE'
+    elseif r:find('native breach rejected',1,true) then
+        return 'NATIVE_REJECTED'
+    elseif r:find('traverse + secure both stalled',1,true)
+        or r:find('traverse bounded max reached',1,true) then
+        return 'TRAVERSE_STALLED'
+    elseif r:find('without measurable approach',1,true) then
+        return 'PATH_NO_GAIN'
+    elseif r:find('breach accepted but team stalled',1,true) then
+        return 'BREACH_STALLED'
+    elseif r:find('stalled',1,true) or r:find('no member movement',1,true)
+        or r:find('stationary',1,true) then
+        return 'APPROACH_STALLED'
+    end
+    return 'UNKNOWN'
+end
+-- End v1.5.16 failure taxonomy.
+
 SWAT_AUTOPILOT_1510_RECOVERY={}
 function SWAT_AUTOPILOT_1510_RECOVERY.defer_door(ctx,task,t,reason)
     ctx.smart_door_failures=ctx.smart_door_failures or {}
     local before=ctx.smart_door_failures[task.id]
     local n=(before and before.n or 0)+1
     local cfg=SWAT_AUTOPILOT_SWEEP_CFG
+    local category=SWAT_AUTOPILOT_1516_FAILURE.classify(reason)
     local backoff=math.min(cfg.door_failure_max_s,cfg.door_failure_base_s*2^math.min(n-1,4))
+    if category=='TACTICAL_BUSY' then backoff=math.min(backoff,30) end
+    if category=='INVALID_STATE' then backoff=math.min(backoff,45) end
     local opened=valid(task.obj) and door_open(task.obj) or false
-    local traverse_failure=opened and task.step=='traverse'
+    -- Only observed traversal stalls count against the two-failure route cap.
+    -- Combat/cover occupying the same doorway is NOT a failed traversal.
+    local traverse_failure=opened and task.step=='traverse' and category=='TRAVERSE_STALLED'
     local open_failures=(before and before.open_failures or 0)+(traverse_failure and 1 or 0)
     ctx.smart_door_failures[task.id]={n=n,t=t,retry_at=t+backoff,reason=reason,
-        was_open=opened,open_failures=open_failures}
+        category=category,was_open=opened,open_failures=open_failures}
+    ctx.smart_nav_stats=ctx.smart_nav_stats or {submitted=0,failed=0,crossed=0,retried=0}
+    ctx.smart_nav_stats.failed=ctx.smart_nav_stats.failed+1
     if traverse_failure and open_failures>=cfg.open_door_exhaust_after then
         -- A route that repeatedly cannot be traversed is NOT proof of a
         -- cleared room. Exclude it as a navigation candidate this mission.
@@ -1447,8 +1490,8 @@ function SWAT_AUTOPILOT_1510_RECOVERY.defer_door(ctx,task,t,reason)
         smartlog(string.format('[NAV][OPEN_EXHAUSTED] %s traversals=%d; not visited / not cleared; excluded from automatic re-selection this mission',
             tostring(task.label),open_failures))
     end
-    smartlog(string.format('[RECOVERY][DOOR_QUARANTINE] %s fail=%d reason=%s retry_after=%.0fs; no fake clear',
-        tostring(task.label),n,tostring(reason),backoff))
+    smartlog(string.format('[RECOVERY][DOOR_QUARANTINE] %s fail=%d category=%s reason=%s retry_after=%.0fs; no fake clear',
+        tostring(task.label),n,category,tostring(reason),backoff))
     return backoff
 end
 function SWAT_AUTOPILOT_1510_RECOVERY.door_succeeded(ctx,task)
@@ -1528,6 +1571,56 @@ function SWAT_AUTOPILOT_1514_ROUTING.mark_rearm(ctx,item)
     return true
 end
 
+-- v1.5.16: an OBSERVED crossing graph, not a guessed room/NavMesh map.
+-- Only the plane-crossing verifier adds confirmed edges. We never join two
+-- doors merely because their threat anchors are near each other across a wall.
+SWAT_AUTOPILOT_1516_GRAPH={}
+function SWAT_AUTOPILOT_1516_GRAPH.record_crossing(ctx,task,role,t)
+    if not (task and task.id and task.pos and task.far) then return false end
+    ctx.smart_route_graph=ctx.smart_route_graph or {edges={},recent={}}
+    local graph=ctx.smart_route_graph
+    if graph.edges[task.id] then return false end
+    local entry={door=task.id,from=task.pos,to=task.far,role=role,t=t}
+    graph.edges[task.id]=entry
+    graph.recent[#graph.recent+1]=entry
+    ctx.smart_nav_stats=ctx.smart_nav_stats or {submitted=0,failed=0,crossed=0,retried=0}
+    ctx.smart_nav_stats.crossed=ctx.smart_nav_stats.crossed+1
+    if #graph.recent>24 then table.remove(graph.recent,1) end
+    smartlog(string.format('[ROUTE][CROSSED] %s door=%s confirmed_edges=%d; no room-clear or NavMesh claim',
+        tostring(role),tostring(task.label or task.id),#graph.recent))
+    return true
+end
+function SWAT_AUTOPILOT_1516_GRAPH.frontier_bonus(ctx,role,origin,item,near,t,is_open,failed)
+    if not (role=='red' and origin and item and near) or is_open or failed then return 0 end
+    local graph=ctx.smart_route_graph
+    if not graph then return 0 end
+    local cfg=SWAT_AUTOPILOT_SWEEP_CFG
+    local best=0
+    for _,edge in ipairs(graph.recent or {}) do
+        if edge.role==role and edge.door~=item.id and edge.to
+            and t-edge.t>=0 and t-edge.t<=cfg.frontier_anchor_near_s
+            and math.abs(origin.Z-edge.to.Z)<=SMART_FLOOR_HEIGHT
+            and math.abs(near.Z-edge.to.Z)<=SMART_FLOOR_HEIGHT then
+            local d1,d2=dist(origin,edge.to),dist(near,edge.to)
+            if d1<=cfg.frontier_anchor_origin_radius
+                and d2<=cfg.frontier_anchor_candidate_radius then
+                local bonus=math.min(cfg.frontier_max_bonus,
+                    math.max(0,cfg.frontier_max_bonus-d2*0.13))
+                if bonus>best then best=bonus end
+            end
+        end
+    end
+    return best
+end
+function SWAT_AUTOPILOT_1516_GRAPH.health(ctx,t)
+    if not ctx or t-(ctx.smart_nav_health_log_t or -1e9)<45 then return end
+    ctx.smart_nav_health_log_t=t
+    local m=ctx.smart_nav_stats or {}
+    smartlog(string.format('[NAV][HEALTH] submitted=%d failed=%d real_crossings=%d move_retries=%d; crossings are NOT room clears',
+        m.submitted or 0,m.failed or 0,m.crossed or 0,m.retried or 0))
+end
+-- End v1.5.16 observed crossing graph.
+
 local function closest_room(ctx, origin, t, avoid_slot)
     -- Enumerate ALL loaded Door actors, cache per mission to bound UE scans.
     if not ctx.smart_doors or t-(ctx.smart_doors_t or -1e9)>=SWAT_AUTOPILOT_SWEEP_CFG.door_cache_s then
@@ -1591,12 +1684,15 @@ local function closest_room(ctx, origin, t, avoid_slot)
                         -- Prefer actual unopened frontiers; open doors are
                         -- eligible only when there is a useful route to try.
                         -- Never reward repeatedly failed open-door navigation.
+                        local frontier_role=(avoid_slot=='smart_task') and 'blue' or 'red'
+                        local frontier_bonus=SWAT_AUTOPILOT_1516_GRAPH.frontier_bonus(
+                            ctx,frontier_role,origin,item,near,t,is_open,failed)
                         local score=d + (floor_delta>SMART_FLOOR_HEIGHT and floor_delta*1.5 or 0)
                             + (is_open and SWAT_AUTOPILOT_SWEEP_CFG.open_door_priority_penalty or 0)
-                            + (failed and failed.n or 0)*180
+                            + (failed and failed.n or 0)*180 - frontier_bonus
                         if not best_d or score<best_d then
                             best={kind="door",obj=door,id=item.id,pos=near,far=far,front=front,
-                                label=item.short,open_retest=open_retest}
+                                label=item.short,open_retest=open_retest,frontier_bonus=frontier_bonus}
                             best_d=score
                         end
                     end
@@ -1607,6 +1703,12 @@ local function closest_room(ctx, origin, t, avoid_slot)
         else
             stats.invalid=stats.invalid+1
         end
+    end
+    if best and (best.frontier_bonus or 0)>0
+        and t-(ctx.frontier_bias_log_t or -1e9)>=18 then
+        ctx.frontier_bias_log_t=t
+        smartlog(string.format('[ROUTE][FRONTIER] %s preference=%.0f based on prior confirmed crossing; not a proven connected room',
+            tostring(best.label),best.frontier_bonus))
     end
     if not best and t-(ctx.red_no_route_report_t or -1e9)>=20 then
         ctx.red_no_route_report_t=t
@@ -1768,6 +1870,106 @@ function SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,role,t,within,total,near
         task.stage_member_diag or 'unavailable'))
 end
 
+-- v1.5.16: feedback is OBSERVATION of native SWAT activity, never proof
+-- that GiveMove/Breach/Search succeeded. No new native hooks are installed.
+SWAT_AUTOPILOT_1516_COMMAND={}
+function SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,phase,t)
+    if not (ctx and task) then return end
+    if not task.command_serial then
+        ctx.smart_command_serial=(ctx.smart_command_serial or 0)+1
+        task.command_serial=ctx.smart_command_serial
+    end
+    task.command_phase=phase
+    task.command_since=t
+    task.command_activity_seen=nil
+    task.command_motion_seen=nil
+    task.command_member_samples=nil
+    smartlog(string.format('[CMD][SUBMITTED] #%d %s %s %s; native outcome not yet confirmed',
+        task.command_serial,tostring(task.role),tostring(phase),tostring(task.label)))
+end
+function SWAT_AUTOPILOT_1516_COMMAND.accepts(task,act)
+    if not (task and type(act)=='string') then return false end
+    act=act:lower()
+    if task.command_phase=='APPROACH' or task.command_phase=='TRAVERSE' then
+        return act:find('move',1,true)~=nil or act:find('stack',1,true)~=nil
+    elseif task.command_phase=='BREACH' then
+        return act:find('breach',1,true)~=nil or act:find('door',1,true)~=nil
+            or act:find('stack',1,true)~=nil
+    else
+        return act:find('search',1,true)~=nil or act:find('secure',1,true)~=nil
+            or act:find('report',1,true)~=nil or act:find('collect',1,true)~=nil
+    end
+end
+function SWAT_AUTOPILOT_1516_COMMAND.activity(ctx,role,act,t)
+    if not (ctx and role and act) then return end
+    local task=(role=='red' and ctx.smart_task) or (role=='blue' and ctx.guard_task)
+    if task and task.command_since and t>=task.command_since
+        and SWAT_AUTOPILOT_1516_COMMAND.accepts(task,act)
+        and not task.command_activity_seen then
+        task.command_activity_seen=true
+        task.command_activity_t=t
+        smartlog(string.format('[CMD][ACTIVITY_OBSERVED] #%d %s activity=%s; not attributed to order success',
+            task.command_serial,task.command_phase,tostring(act)))
+    end
+end
+function SWAT_AUTOPILOT_1516_COMMAND.poll(ctx,task,role,t)
+    if not (ctx and task and task.command_since) then return end
+    local members=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,role) or (ctx.swats or {})
+    task.command_member_samples=task.command_member_samples or {}
+    local moved=false
+    for _,sw in ipairs(members) do
+        if valid(sw.pawn) then
+            -- Actor identity rather than list index: officers may reorder.
+            local id=object_id(sw.pawn)
+            local pos=loc(sw.pawn)
+            if id and pos then
+                local prev=task.command_member_samples[id]
+                if prev and dist(prev,pos)>=SWAT_AUTOPILOT_SWEEP_CFG.stage_member_move_eps then
+                    moved=true
+                end
+                task.command_member_samples[id]=pos
+            end
+        end
+        if not task.command_activity_seen and valid(sw.ctl) then
+            local ok,a=pcall(function() return sw.ctl.CurrentActivity end)
+            if ok and valid(a) then
+                local okdone,done=pcall(function() return a:IsActivityComplete() end)
+                if not (okdone and done==true) then
+                    local okname,act=pcall(function() return name(a) end)
+                    if okname and SWAT_AUTOPILOT_1516_COMMAND.accepts(task,act) then
+                        SWAT_AUTOPILOT_1516_COMMAND.activity(ctx,role,act,t)
+                    end
+                end
+            end
+        end
+    end
+    if moved then
+        task.command_last_motion_t=t
+        if not task.command_motion_seen then
+            task.command_motion_seen=true
+            smartlog(string.format('[CMD][MOTION_OBSERVED] #%d %s one member moved; not proof of target arrival',
+                task.command_serial,tostring(task.command_phase)))
+        end
+    end
+end
+function SWAT_AUTOPILOT_1516_COMMAND.inflight(task,t)
+    -- A one-time retry already has its own short response window. Do not
+    -- start a second in-flight grace for that same retry indefinitely.
+    if not (task and task.command_phase=='APPROACH' and not task.move_retried
+        and task.command_activity_seen and not task.command_motion_seen
+        and task.command_since) then return false end
+    return t-task.command_since>=0
+        and t-task.command_since<SWAT_AUTOPILOT_SWEEP_CFG.native_inflight_grace_s
+end
+function SWAT_AUTOPILOT_1516_COMMAND.finish(task,outcome,reason)
+    if task and task.command_serial then
+        smartlog(string.format('[CMD][%s] #%d %s %s; %s',
+            tostring(outcome),task.command_serial,tostring(task.role),
+            tostring(task.label),tostring(reason or 'no actor confirmation')))
+    end
+end
+-- End v1.5.16 native order observations.
+
 local function issue_task(ctx,item,t,score,team,slot_name)
     team=team or team_sweep()
     slot_name=slot_name or "smart_task"
@@ -1810,6 +2012,8 @@ local function issue_task(ctx,item,t,score,team,slot_name)
         return false
     end
     if item.kind=='door' then
+        ctx.smart_nav_stats=ctx.smart_nav_stats or {submitted=0,failed=0,crossed=0,retried=0}
+        ctx.smart_nav_stats.submitted=ctx.smart_nav_stats.submitted+1
         SWAT_AUTOPILOT_1514_ROUTING.mark_rearm(ctx,item)
     end
     local timeout=math.min(SWAT_AUTOPILOT_SWEEP_CFG.travel_max_s,SMART_TASK_S+initial_dist/SWAT_AUTOPILOT_SWEEP_CFG.travel_speed)
@@ -1819,6 +2023,8 @@ local function issue_task(ctx,item,t,score,team,slot_name)
     ctx[slot_name]={kind=item.kind,id=item.id,obj=item.obj,t=t,pos=item.pos,far=item.far,front=item.front,
                     step=step,team=team,ec=score.ec,rc=score.rc,label=item.label,timeout=timeout,
                     last_motion_pos=origin,last_motion_t=t,initial_dist=initial_dist,role=owner_role}
+    SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,ctx[slot_name],
+        step=='approach' and 'APPROACH' or 'SEARCH',t)
     if step=='approach' then
         SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,owner_role,ctx[slot_name],t)
         ctx[slot_name].last_member_motion_t=t
@@ -1841,6 +2047,7 @@ SWAT_AUTOPILOT_153_ROLES.defer_task=function(ctx,task,slot_name,t,reason)
     if task.kind=='door' then
         SWAT_AUTOPILOT_1510_RECOVERY.defer_door(ctx,task,t,reason)
     end
+    SWAT_AUTOPILOT_1516_COMMAND.finish(task,'ABORT',reason)
     smartlog('[STAGE] '..tostring(reason)..' -> release '..tostring(task.label)..' (not marked cleared)')
     ctx[(slot_name=='guard_task') and 'blue_replan_after' or 'red_replan_after']=t+SWAT_AUTOPILOT_SWEEP_CFG.replan_quiet_s
     ctx[slot_name]=nil
@@ -1868,8 +2075,9 @@ function SWAT_AUTOPILOT_1510_RECOVERY.try_traverse(ctx,task,t,role,reason)
     task.timeout=SWAT_AUTOPILOT_SWEEP_CFG.open_door_traverse_s
     task.last_motion_pos=command_origin(ctx,role)
     task.last_motion_t=t
+    SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,'TRAVERSE',t)
     SWAT_AUTOPILOT_1512_NAV.traverse_motion(ctx,role,task,t)
-    smartlog('[NAV][TRAVERSE] '..tostring(task.label)..' open; offset into room='..
+    smartlog('[NAV][TRAVERSE]'..' open; offset into room='..
         tostring(SWAT_AUTOPILOT_SWEEP_CFG.open_door_offset)..' units; reason='..tostring(reason))
     return true
 end
@@ -1878,6 +2086,8 @@ local function current_task_result(ctx,t,score,slot_name)
     slot_name=slot_name or "smart_task"
     local task=ctx[slot_name]
     if not task then return false end
+    SWAT_AUTOPILOT_1516_COMMAND.poll(ctx,task,task.role or
+        (slot_name=='guard_task' and 'blue' or 'red'),t)
     if task.kind=="door" and task.step=="approach" then
         local owner_role=slot_name=="guard_task" and "blue" or "red"
         if not valid(task.obj) or not valid(ctx.mgr) then
@@ -1952,6 +2162,7 @@ local function current_task_result(ctx,t,score,slot_name)
             end
             smartlog('[STAGE][NATIVE_END] '..owner_role..' breach '..tostring(task.label))
             task.step="breach"
+            SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,'BREACH',t)
             task.t=t
             task.timeout=SWAT_AUTOPILOT_SWEEP_CFG.breach_max_s
             task.last_motion_t=t
@@ -1984,18 +2195,25 @@ local function current_task_result(ctx,t,score,slot_name)
         -- Give one real native movement retry before declaring a straggler
         -- irrecoverable. Never override combat/cover/arrest to force movement.
         if motion_idle>=cfg.stage_retry_s and not task.move_retried and tactical_wait==0
-            and not tactical_active then
+            and not tactical_active and not SWAT_AUTOPILOT_1516_COMMAND.inflight(task,t) then
             task.move_retried=true
             local ok=own_order(function() ctx.mgr:GiveMoveCommand(task.team,task.pos) end)
-            if ok then task.move_retry_t=t end
+            if ok then
+                task.move_retry_t=t
+                ctx.smart_nav_stats=ctx.smart_nav_stats or {submitted=0,failed=0,crossed=0,retried=0}
+                ctx.smart_nav_stats.retried=ctx.smart_nav_stats.retried+1
+                SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,'APPROACH',t)
+            end
             SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
                 stationary,tactical_wait,motion_idle,ok and 'MOVE_RETRY' or 'MOVE_RETRY_ERROR')
         end
         local retry_grace=task.move_retry_t and (t-task.move_retry_t)<cfg.stage_retry_grace_s
             and age<cfg.stage_progress_max_s
+        local native_inflight=SWAT_AUTOPILOT_1516_COMMAND.inflight(task,t)
         -- Fix v1.5.12: a tactical member and an idle partner must not cancel
         -- the entire task during the SAME tactical grace tick.
-        if observed>0 and stationary>0 and tactical_wait==0 and not tactical_grace and not retry_grace
+        if observed>0 and stationary>0 and tactical_wait==0 and not tactical_grace
+            and not retry_grace and not native_inflight
             and age>=cfg.stage_member_stall_s then
             SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
                 stationary,tactical_wait,motion_idle,'MEMBER_STALLED')
@@ -2003,7 +2221,7 @@ local function current_task_result(ctx,t,score,slot_name)
                 '[FAST] required team member stationary outside staging range')
         end
         if task.initial_dist and task.initial_dist>1100 and tactical_wait==0
-            and not tactical_grace and not retry_grace
+            and not tactical_grace and not retry_grace and not native_inflight
             and motion_idle>=cfg.remote_door_stall_s then
             SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
                 stationary,tactical_wait,motion_idle,'REMOTE_STALLED')
@@ -2030,6 +2248,9 @@ local function current_task_result(ctx,t,score,slot_name)
         if retry_grace then
             deadline=math.max(deadline,task.move_retry_t-task.t+cfg.stage_retry_grace_s)
         end
+        if native_inflight then
+            deadline=math.max(deadline,task.command_since-task.t+cfg.native_inflight_grace_s)
+        end
         local still_moving=(observed>0 and stationary==0
             and motion_idle<SWAT_AUTOPILOT_SWEEP_CFG.stage_member_stall_s)
         -- Keep a real cross-floor/long-route march going (max 88s), but
@@ -2041,7 +2262,7 @@ local function current_task_result(ctx,t,score,slot_name)
                     owner_role,task.label,within,total,moving))
             end
         elseif (motion_idle>=cfg.nav_stall_s and tactical_wait==0
-            and not tactical_grace and not retry_grace)
+            and not tactical_grace and not retry_grace and not native_inflight)
             or age>=deadline then
             SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
                 stationary,tactical_wait,motion_idle,'APPROACH_TIMEOUT')
@@ -2141,6 +2362,8 @@ local function current_task_result(ctx,t,score,slot_name)
                 if p and crossed then
                     ctx.smart_visited[task.id]=true
                     SWAT_AUTOPILOT_1510_RECOVERY.door_succeeded(ctx,task)
+                    SWAT_AUTOPILOT_1516_GRAPH.record_crossing(ctx,task,owner_role,t)
+                    SWAT_AUTOPILOT_1516_COMMAND.finish(task,'CROSSED','verified player-plane geometry, not room cleared')
                     smartlog("[STAGE] assigned "..owner_role.." crossed door plane/far side (NOT proof room cleared): "..task.label)
                     ctx[(slot_name=="guard_task") and "blue_replan_after" or "red_replan_after"]=t+SWAT_AUTOPILOT_SWEEP_CFG.replan_quiet_s
                     ctx[slot_name]=nil
@@ -2206,6 +2429,7 @@ local function current_task_result(ctx,t,score,slot_name)
                 task.timeout=cfg.open_door_retry_timeout_s
                 task.traverse_members=nil
                 task.last_motion_t=t
+                SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,'SEARCH',t)
                 SWAT_AUTOPILOT_1512_NAV.traverse_motion(ctx,role,task,t)
                 smartlog('[NAV][TRAVERSE_SECURE] '..tostring(task.label)..' motion stalled; far-side anchor fallback (NOT cleared)')
                 return true
@@ -2274,6 +2498,7 @@ smart_dispatch=function(ctx,t,idle)
             tostring(score.rc),tostring(score.rt),tostring(score.ec),tostring(score.et)))
     end
     scan_world(ctx,t)
+    SWAT_AUTOPILOT_1516_GRAPH.health(ctx,t)
     if ((score.rp==0 and #(ctx.smart_people or {})>0)
         or (score.ep==0 and #(ctx.smart_evidence or {})>0))
         and t-(ctx.score_actor_divergence_log_t or -1e9)>=30 then
@@ -3059,6 +3284,9 @@ local function watch_activities()
             local meaningful=act:find("Breach") or act:find("Door") or act:find("Secure")
                 or act:find("Evidence") or act:find("Report") or act:find("Arrest")
                 or act:find("Search") or act:find("Collect")
+            if activity_team then
+                SWAT_AUTOPILOT_1516_COMMAND.activity(current,activity_team,act,now())
+            end
             if meaningful then
                 current.smart_last_meaningful_activity=now() -- diagnostics only
                 if activity_team then

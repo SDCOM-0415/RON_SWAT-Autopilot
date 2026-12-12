@@ -1,6 +1,6 @@
 # RON SWAT Autopilot
 
-基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.15**。
+基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.16**。
 
 > **原始项目与署名**：本项目的原始 v1.0 来自 Nexus Mods 的 [SWAT Autopilot（Mod #8900）](https://www.nexusmods.com/readyornot/mods/8900)，原始页面上传者为 **CostMillion**，原始发布于 **2026-10-06**。本 GitHub 仓库为后续修改和历史归档，**并非从零创作原始 Mod**。请保留原作者署名。
 
@@ -25,6 +25,12 @@
 
 详见 [Game Mechanics 兼容性分析与回归要求](docs/CHANGES_IN_GAME_MECHANICS_COMPAT.md)。依据第三方 Mod 的 Nexus 再分发权限，仓库和 Vortex 包不提供该 Mod 的解包文件。
 
+## 队友 AI 规划与实际行动反馈
+
+红队在选择安全候选门时，会参考**本局真实发生过的门平面跨越记录**来稍微提高附近新前沿门的优先级；这些记录不是完整房间拓扑图，也不保证 NavMesh 可通行。派发原生命令后，脚本观察实际 AI 活动与队员位移，在有界窗口内保护仍在进行的原生移动请求，按不同停滞原因退避并重新规划。蓝队护航、F8 四模式和原版交战规则不变。
+
+技术说明、诊断标记及回归方案详见 [v1.5.16 AI 路线记忆与反馈](docs/AI_ROUTING_1516.md)，详细历史修改仍以 [CHANGELOG.md](CHANGELOG.md) 为准。
+
 ## 安装
 
 需要游戏的 UE4SS Lua Mod 加载环境。可使用 Vortex 包或手动把主线文件放入：
@@ -43,7 +49,7 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 
 ## 版本、历史与验证
 
-- `Scripts/main.lua` 是最新维护源码（v1.5.15）。
+- `Scripts/main.lua` 是最新维护源码（v1.5.16）。
 - **所有历史源码只通过 Git commit 保存**：自 v1.0 起，每次迭代都在同一个 `Scripts/main.lua` 路径提交修改；原先重复存储的 `history/` 目录已从当前分支删除。两个 v1.0 调试变体也有各自的提交。
 - 可以在 GitHub 查看 [该脚本的提交历史](https://github.com/SDCOM-0415/RON_SWAT-Autopilot/commits/main/Scripts/main.lua)，选择任意提交查看当时的源码；无需在仓库里建立版本副本。
 - [CHANGELOG.md](CHANGELOG.md) 记录各版本修复细节、实机日志与验证状态；提交按版本顺序导入，**导入的提交时间不是当年的开发日期**。
