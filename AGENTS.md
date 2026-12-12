@@ -18,8 +18,8 @@
 | `Scripts/main.lua` | 当前维护主线；F8 模式、原生 Hook、红蓝队调度、任务状态机和 DamageTracker |
 | `enabled.txt` | UE4SS Mod 启用标记 |
 | `git log -- Scripts/main.lua` | **唯一的历史源码记录机制**：每个版本独立 commit，对同一个文件逐次修改；包含 1.0 时期的两个调试阶段 |
-| `README.md` | 中文安装、模式、来源、已知限制 |
-| `CHANGELOG.md` | 真实历史版本对应的修改与验证状态 |
+| `README.md` | 中文项目简介、功能、安装、来源及已知限制；不放按版本组织的修复详情 |
+| `CHANGELOG.md` | 每版具体修复、日志佐证、参数变化、回归与验证状态 |
 | `AGENTS.md` | 本工作约定 |
 
 历史提交是从当时保存的版本包按顺序**重新导入**，本次 Git commit 的日期不是原版源码的最初开发日期。禁止伪造旧提交时间或将重新构建版本说成原作者原版发行包。**不要建立 `history/v*/main.lua`、`old/`、`versions/` 等冗余历史源码目录；版本迭代应直接修改 `Scripts/main.lua` 并提交一次独立 Git commit。** 旧版可通过 `git show <commit-sha>:Scripts/main.lua` 恢复或查阅。
