@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.0 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.7 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.6-independent-red-blue-manual-30s"
+local MOD_VERSION = "1.5.7-resilient-objective-first"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -59,21 +59,21 @@ local FALLIN_THRESHOLD = 12         -- FallIn activities per period above which 
 local AUTO_IDLE_S = 8               -- autopilot started while walking: nobody moves / acts for this long -> back to "move to the door"
 local MOVE_EPS = 100                -- a SWAT that moved less than this over that time counts as "not moving"
 local STALL_S = 12                  -- auto planner runs after this much genuine inactivity
-local SMART_SCAN_S = 6              -- avoid scanning the world on every tick
-local SMART_TASK_S = 26             -- time to let the SWAT perform a task before re-planning
-local SMART_ACTIVITY_GRACE_S = 5     -- do not override an arrest, evidence or breach activity
+local SMART_SCAN_S = 4              -- avoid scanning the world on every tick
+local SMART_TASK_S = 24             -- time to let the SWAT perform a task before re-planning
+local SMART_ACTIVITY_GRACE_S = 4     -- do not override an arrest, evidence or breach activity
 local SMART_RANGE = 3000           -- local-range threshold is used ONLY for logging, never for filtering
 SWAT_AUTOPILOT_SWEEP_CFG={
-    door_cache_s=15, retry_backoff_s=95, travel_speed=260,
-    travel_max_s=270, nav_stall_s=40, nav_progress_eps=120,
+    door_cache_s=15, retry_backoff_s=42, travel_speed=260,
+    travel_max_s=160, nav_stall_s=26, nav_progress_eps=120,
     stage_ready_radius=950, stage_near_radius=700,
-    stage_retry_s=16, stage_max_wait_s=75, stage_min_s=6,
-    breach_max_s=65, breach_settle_s=20, replan_quiet_s=12
+    stage_retry_s=13, stage_max_wait_s=52, stage_min_s=8,
+    breach_max_s=44, breach_settle_s=14, replan_quiet_s=4
 }
 SWAT_AUTOPILOT_SAFE_HOOK_PROFILE=true -- reduce native hook surface during crash isolation
 local SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick
 local SMART_FLOOR_HEIGHT = 230      -- don't mark a different floor as cleared
-local SMART_MAX_ATTEMPTS = 2       -- after this many attempts, use a longer cooldown, not a permanent ban
+local SMART_MAX_ATTEMPTS = 3       -- after this many attempts, use a longer cooldown, not a permanent ban
 local SMART_DEBUG = true           -- readable [SMART] entries in UE4SS.log
 local SMART_TARGET_SCAN_S = 12     -- cache expensive object discovery
 -- GameMechanics compatibility: the AI-retaliation controller can inspect/modify team hostility.
@@ -137,8 +137,8 @@ local own_command_depth = 0
 local GUARD_TASK_RADIUS = 780       -- only safe people/evidence close to the captain
 local GUARD_REJOIN_RADIUS = 700     -- do not let the entire escort team wander away
 local GUARD_REISSUE_S = 18         -- throttles rejoin commands
-local GUARD_SCAN_S = 8
-local GUARD_TASK_COOLDOWN_S = 7
+local GUARD_SCAN_S = 6
+local GUARD_TASK_COOLDOWN_S = 5
 local function split_roles() return type(TEAM_RED)=="number" and type(TEAM_BLUE)=="number" and TEAM_RED~=TEAM_BLUE end
 local function team_sweep() return split_roles() and TEAM_RED or TEAM_SQUAD end
 local function team_guard() return split_roles() and TEAM_BLUE or nil end
@@ -177,6 +177,10 @@ SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_QUIET_S=5
 SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_TIMEOUT_S=38
 SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_MAX_S=200
 SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_PERSISTENT_TIMEOUT_S=30 -- Hold/CoverArea resume escort after 30 game seconds
+SWAT_AUTOPILOT_156_CAPTAIN.MODE2_START_GRACE_S=8
+SWAT_AUTOPILOT_156_CAPTAIN.MODE2_PERSISTENT_S=30
+SWAT_AUTOPILOT_156_CAPTAIN.MODE2_MAX_WAIT_S=90
+SWAT_AUTOPILOT_156_CAPTAIN.MODE2_NO_ACTIVITY_S=22
 SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_POSITION_RADIUS=800
 SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_PERSISTENT={
     GiveHoldCommand=true,
@@ -208,18 +212,78 @@ local function captain_lock(ctx,team,method,location)
     elseif team==TEAM_RED then ctx.manual_locks.red=true
     elseif team==TEAM_BLUE then ctx.manual_locks.blue=true
     else ctx.manual_locks.red=true; ctx.manual_locks.blue=true end
+    -- Mode 2 captain precedence is a task lease, not an infinite lock.
+    local ts=now()
+    ctx.manual_lock_meta=ctx.manual_lock_meta or {}
+    for _,which in ipairs({'red','blue'}) do
+        if ctx.manual_locks[which] then
+            ctx.manual_lock_meta[which]={started=ts,method=method,observed=false,last_active=ts,
+                persistent=(method=='GiveHoldCommand' or method=='GiveCoverAreaCommand')}
+        end
+    end
     if ctx.manual_locks.red then ctx.smart_task=nil end
     if ctx.manual_locks.blue then ctx.guard_task=nil end
     if not ctx.manual_message or ctx.manual_message~=method then
         ctx.manual_message=method
         log('[CAPTAIN] mode2 external order takes precedence: '..method..' team='..tostring(team)..
-            '; affected autonomous team paused until F8 off/on')
+            '; affected autonomous team paused until command completion / bounded timeout')
     end
 end
 local function role_blocked(ctx,which)
     -- A stale lock from mode 2 may never stop RED in mode 1.
     if mode==MODE_DEFAULT and which=='red' then return false end
     return ctx and ctx.manual_locks and ctx.manual_locks[which]==true
+end
+function SWAT_AUTOPILOT_156_CAPTAIN.tick_mode2_locks(ctx,t)
+    if mode~=MODE_TEAM_AUTO or not ctx or not ctx.manual_lock_meta then return end
+    for _,which in ipairs({'red','blue'}) do
+        local lock=ctx.manual_lock_meta[which]
+        if lock and ctx.manual_locks and ctx.manual_locks[which] then
+            local elapsed=t-lock.started
+            local active=false
+            local seen=false
+            if not lock.persistent then
+                local team=SWAT_AUTOPILOT_153_ROLES.team_members(ctx,which)
+                for _,sw in ipairs(team) do
+                    if valid(sw.ctl) then
+                        local ok,activity=pcall(function() return sw.ctl.CurrentActivity end)
+                        if ok and valid(activity) then
+                            local okname,fullname=pcall(function() return activity:GetFullName() end)
+                            local n=okname and tostring(fullname):lower() or ''
+                            local work=n:find('move',1,true) or n:find('breach',1,true)
+                                or n:find('secure',1,true) or n:find('arrest',1,true)
+                                or n:find('stack',1,true) or n:find('report',1,true)
+                                or n:find('collect',1,true) or n:find('search',1,true)
+                            if work then
+                                seen=true
+                                local okdone,done=pcall(function() return activity:IsActivityComplete() end)
+                                if not(okdone and done==true) then active=true end
+                            end
+                        end
+                    end
+                end
+                if seen then lock.observed=true; lock.last_active=t end
+            end
+            local reason=nil
+            if lock.persistent and elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.MODE2_PERSISTENT_S then
+                reason='persistent 30s lease expired'
+            elseif not lock.persistent and lock.observed and not active
+                and elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.MODE2_START_GRACE_S then
+                reason='captain activity completed'
+            elseif not lock.persistent and not lock.observed
+                and elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.MODE2_NO_ACTIVITY_S then
+                reason='captain order did not start activity'
+            elseif elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.MODE2_MAX_WAIT_S then
+                reason='captain order max lease expired'
+            end
+            if reason then
+                ctx.manual_locks[which]=nil
+                ctx.manual_lock_meta[which]=nil
+                ctx[(which=='red') and 'red_replan_after' or 'blue_replan_after']=t+2
+                log('[CAPTAIN][MODE2_RESUME] '..which..' '..tostring(lock.method)..' '..reason)
+            end
+        end
+    end
 end
 function SWAT_AUTOPILOT_156_CAPTAIN.hook_location(param)
     if not param then return nil end
@@ -560,10 +624,13 @@ end
 
 local function after(ms, fn)
     ExecuteWithDelay(ms, function()
-        ExecuteInGameThread(function()
-            local ok, e = pcall(fn)
-            if not ok then print("[" .. MOD_NAME .. "] internal error: " .. tostring(e) .. "\n") end
+        local ok_thread,thread_err=pcall(function()
+            ExecuteInGameThread(function()
+                local ok,e=xpcall(fn,debug.traceback)
+                if not ok then print("[" .. MOD_NAME .. "] [SCHED][CALLBACK_ERROR] " .. tostring(e) .. "\n") end
+            end)
         end)
+        if not ok_thread then print("[" .. MOD_NAME .. "] [SCHED][THREAD_ERROR] "..tostring(thread_err).."\n") end
     end)
 end
 
@@ -921,6 +988,18 @@ end
 local watch_stall   -- forward declaration
 local smart_dispatch -- defined below, game thread only
 
+local function arm_red_dispatch(ctx, reason)
+    if not ctx or not ctx.auto_on or not enabled or ctx.phase~='auto' then return false end
+    ctx.stall_token=(ctx.stall_token or 0)+1
+    local s,tk=session,ctx.stall_token
+    ctx.red_heartbeat_t=now()
+    ctx.red_error_count=0
+    -- The previous generation exits when it wakes up, preventing duplicate dispatch.
+    after(TICK_MS,function() watch_stall(s,ctx,tk) end)
+    log('[SCHED] RED dispatch armed generation='..tostring(tk)..' reason='..tostring(reason))
+    return true
+end
+
 -- GameMechanics compatibility: never manufacture a friendly-death event or
 -- rewrite SquadLeader/bSquadLeader. RON_GameMechanics' dedicated
 -- BP_NoTurnTraitor_Controller uses team/hostility state and must own it.
@@ -940,10 +1019,8 @@ local function start_auto(ctx)
     dump_swats(ctx, "autopilot start")
     after(10000, function() if valid(ctx.pc) and validate(ctx) then dump_swats(ctx, "autopilot +10s") end end)
     ctx.fallin_n, ctx.fallin_streak = 0, 0
-    ctx.stall_token = (ctx.stall_token or 0) + 1
     ctx.stall_snap = nil
-    local s, tk = session, ctx.stall_token
-    after(TICK_MS, function() watch_stall(s, ctx, tk) end)
+    arm_red_dispatch(ctx, "start_auto")
     log("autopilot started (" .. #ctx.swats .. " SWAT)")
 end
 
@@ -1281,6 +1358,8 @@ local function scan_world(ctx, t)
             local reported=known_flag(person,{"bIsReported","bReported","bHasBeenReported","bWasReported"})
             local dead=known_flag(person,{"bIsDead","bDead","bIsIncapacitated","bIncapacitated","bIsUnconscious"})
             local arrested=known_flag(person,{"bIsArrested","bArrested","bHandcuffed","bIsHandcuffed","bIsRestrained"})
+            -- Never treat an unrestrained, potentially threatening suspect as
+            -- reportable merely because it spawned or is visible.
             if reported~=true and (dead==true or arrested==true) then
                 inserted(ctx.smart_people,seen_people,person,loc(person),"report",item.short)
             end
@@ -1288,6 +1367,7 @@ local function scan_world(ctx, t)
     end
     if not ctx.smart_classes_logged then
         ctx.smart_classes_logged=true
+        smartlog('[PRIORITY] confirmed safe person reports > collectible evidence > access/clearing > local search; hostile targets use native ROE')
         smartlog(string.format("discovery: glowsticks=%d evidence=%d reportable=%d",
             #ctx.smart_glows,#ctx.smart_evidence,#ctx.smart_people))
         if #ctx.smart_glows==0 then
@@ -1501,10 +1581,15 @@ local function current_task_result(ctx,t,score,slot_name)
                 return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,"door became non-commandable")
             end
             local okbusy,busy=pcall(function() return task.obj:IsAnyInteractionPlaying() end)
-            if okbusy and busy==true then return true end
+            if not okbusy then
+                return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,
+                    'door interaction state unreadable; skipping unsafe native breach')
+            end
+            if busy==true then return true end
             -- Only now may native AI attempt a breach: this team's own pawns
             -- are physically at the door, not merely some SWAT officer.
             local opening=door_open(task.obj) and BREACH.Move or BREACH.Kick
+            smartlog('[STAGE][NATIVE_BEGIN] '..owner_role..' breach '..tostring(task.label))
             local ok,err=own_order(function()
                 ctx.mgr:GiveBreachAndClearCommand(task.obj,opening,task.team,task.pos,
                     nil,nil,false,false,true,true,0,true)
@@ -1512,6 +1597,7 @@ local function current_task_result(ctx,t,score,slot_name)
             if not ok then
                 return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,"native breach rejected: "..tostring(err))
             end
+            smartlog('[STAGE][NATIVE_END] '..owner_role..' breach '..tostring(task.label))
             task.step="breach"
             task.t=t
             task.timeout=SWAT_AUTOPILOT_SWEEP_CFG.breach_max_s
@@ -1651,21 +1737,20 @@ smart_dispatch=function(ctx,t,idle)
     -- of physical actor state. Do not suppress actual unresolved objects just
     -- because a global score count says 0 remaining.
     if split_roles() then
-        -- RED's primary goal is clearing; in full-auto it also handles
-        -- unresolved people/evidence, especially after reachable doors finish.
-        -- All loaded rooms are eligible, regardless of map distance/floor.
-        -- Selection prefers short routes but never imposes a radius cutoff.
-        target=closest_room(ctx,origin,t,"guard_task")
-        if mode==MODE_DEFAULT and target and dist(origin,target.pos)>SMART_RANGE then
+        -- Objective-first: only already-safe, confirmed reportable people and
+        -- collectible evidence. Native SWAT AI handles threatening suspects
+        -- under game ROE; this mod never directly orders a lethal shot.
+        -- Clearing doors is an auxiliary action for reaching/discovering more
+        -- reportable persons and evidence.
+        target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task")
+        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task") end
+        if not target then target=closest_room(ctx,origin,t,"guard_task") end
+        if mode==MODE_DEFAULT and target and target.kind=='door' and dist(origin,target.pos)>SMART_RANGE then
             if t-(ctx.red_extended_log_t or -1e9)>=25 then
                 ctx.red_extended_log_t=t
-                smartlog("[RED] continuing sweep beyond local radius: "..tostring(target.label)..
+                smartlog("[RED] objective search: door access beyond local radius "..tostring(target.label)..
                     " at "..math.floor(dist(origin,target.pos)).." units")
             end
-        end
-        if mode==MODE_TEAM_AUTO or mode==MODE_FULL_AUTO then
-            if not target then target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task") end
-            if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task") end
         end
         if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
             target=probe_nearby(ctx,origin,t)
@@ -1680,10 +1765,15 @@ smart_dispatch=function(ctx,t,idle)
             target=probe_nearby(ctx,origin,t)
         end
     end
-    if target then return issue_task(ctx,target,t,score,team_sweep(),"smart_task") end
+    if target then
+        if target.kind=='report' or target.kind=='evidence' then
+            smartlog('[PRIORITY][RED] '..target.kind..' '..tostring(target.label)..' (native SearchAndSecure; completion must be verified)')
+        end
+        return issue_task(ctx,target,t,score,team_sweep(),"smart_task")
+    end
     if not ctx.smart_no_target_logged or t-ctx.smart_no_target_logged>SMART_LOG_EVERY_S then
         ctx.smart_no_target_logged=t
-        smartlog("[RED] no currently eligible loaded doors on any floor; visited/glow-marked/cooldown/unsupported doors excluded (BLUE escort independent)")
+        smartlog("[RED] no currently eligible report/evidence or safe loaded doors; visited/glow-marked/cooldown targets excluded (BLUE escort independent)")
     end
     return false
 end
@@ -1712,7 +1802,12 @@ local function blue_auto_dispatch(ctx,t)
         target=probe_nearby(ctx,origin,t)
         if target and ctx.smart_task and ctx.smart_task.id==target.id then target=nil end
     end
-    if target then return issue_task(ctx,target,t,score,team_guard(),"guard_task") end
+    if target then
+        if target.kind=='report' or target.kind=='evidence' then
+            smartlog('[PRIORITY][BLUE] '..target.kind..' '..tostring(target.label))
+        end
+        return issue_task(ctx,target,t,score,team_guard(),"guard_task")
+    end
     return false
 end
 
@@ -1899,37 +1994,78 @@ local function guard_dispatch(ctx,t)
     return guard_rejoin(ctx,t)
 end
 local function guard_watch(s,ctx)
-    if s~=session or ctx~=current or not validate(ctx) then return end
+    if s~=session or ctx~=current then return end
+    -- Re-arm before even validating UObjects: UE4SS wrapper failures must
+    -- not permanently kill the independent BLUE watchdog.
+    after(3000,function() guard_watch(s,ctx) end)
+    if not validate(ctx) then return end
+    if ctx.auto_on and enabled and ctx.phase=='auto' then
+        local t=now()
+        -- Independent BLUE heartbeat can revive a lost RED game-thread callback.
+        -- Token generation ensures old callbacks cannot start a second planner.
+        if t-(ctx.red_heartbeat_t or t)>12 then
+            log('[SCHED][RED_WATCHDOG] no RED heartbeat for '..math.floor(t-(ctx.red_heartbeat_t or t))..'s')
+            arm_red_dispatch(ctx,'BLUE watchdog')
+        end
+    end
     if enabled and split_roles() then
         local t=now()
-        if mode==MODE_DEFAULT then SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t) end
+        local ok,err=xpcall(function()
+            if mode==MODE_DEFAULT then SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t)
+            elseif mode==MODE_TEAM_AUTO then SWAT_AUTOPILOT_156_CAPTAIN.tick_mode2_locks(ctx,t) end
+        end,debug.traceback)
+        if not ok then log('[SCHED][BLUE_LOCK_ERROR] '..tostring(err)) end
     end
     if enabled and split_roles() and not role_blocked(ctx,"blue") then
         local t=now()
-        if mode==MODE_DEFAULT then
-            if ctx.auto_on then guard_dispatch(ctx,t) else guard_rejoin(ctx,t) end
-        elseif ctx.auto_on then
-            blue_auto_dispatch(ctx,t)
-        end
+        local ok,err=xpcall(function()
+            if mode==MODE_DEFAULT then
+                if ctx.auto_on then guard_dispatch(ctx,t) else guard_rejoin(ctx,t) end
+            elseif ctx.auto_on then
+                blue_auto_dispatch(ctx,t)
+            end
+        end,debug.traceback)
+        if not ok then log('[SCHED][BLUE_ERROR] '..tostring(err)) end
     end
-    after(3000,function() guard_watch(s,ctx) end)
 end
 
 -- runs the WHOLE time the autopilot is on: if nobody moves and nobody starts any activity for STALL_S,
 -- the squad is ordered to walk to the leader. Everybody moves again, then the AI takes over by itself.
 function watch_stall(s, ctx, token)
-    if s~=session or ctx.stall_token~=token or not ctx.auto_on or not enabled then return end
+    if s~=session or ctx~=current or ctx.stall_token~=token or not ctx.auto_on or not enabled then return end
+    -- CRITICAL: schedule the next tick BEFORE UObject/native operations.
+    -- A thrown Lua/UE4SS wrapper error must not silently strand this team.
+    after(TICK_MS,function() watch_stall(s,ctx,token) end)
+    ctx.red_heartbeat_t=now()
     if not validate(ctx) or not name(ctx.pc.Pawn):find("^BasePlayer") then return end
     local t=now()
-    if mode==MODE_DEFAULT then SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t) end
+    if mode==MODE_TEAM_AUTO then
+        local ok,err=xpcall(function() SWAT_AUTOPILOT_156_CAPTAIN.tick_mode2_locks(ctx,t) end,debug.traceback)
+        if not ok then log('[SCHED][LOCK_ERROR] '..tostring(err)) end
+    end
+    -- Mode 1 BLUE manual work is watched ONLY by the independent BLUE loop;
+    -- errors there must never prevent autonomous RED from clearing/reporting.
     local sn=ctx.stall_snap
     -- Planner owns order pacing; it can issue a safe task before the squad
     -- becomes fully stuck. Active native tasks have their own timeout/grace.
-    local sent=smart_dispatch(ctx,t,false)
-    if split_roles() then
-        if mode==MODE_DEFAULT then guard_dispatch(ctx,t)
-        else blue_auto_dispatch(ctx,t) end
+    local sent=false
+    local ok_red,red_err=xpcall(function() sent=smart_dispatch(ctx,t,false) end,debug.traceback)
+    if not ok_red then
+        ctx.red_error_count=(ctx.red_error_count or 0)+1
+        log('[SCHED][RED_ERROR] # '..ctx.red_error_count..' '..tostring(red_err))
+        -- Discard stale native task state after repeated failures, not the entire scheduler.
+        if ctx.red_error_count>=2 then
+            ctx.smart_task=nil
+            ctx.smart_scan_t=nil
+            ctx.red_replan_after=t+3
+            ctx.red_error_count=0
+            log('[SCHED] RED task state cleared; loop will continue')
+        end
+    else
+        ctx.red_error_count=0
     end
+    -- BLUE has its own watcher. Never couple its native operations to RED's tick.
+
     if not sn then
         ctx.stall_snap={t=t,pos=snapshot(ctx)}
     elseif t-sn.t>=STALL_S then
@@ -1947,7 +2083,6 @@ function watch_stall(s, ctx, token)
         end
         ctx.stall_snap={t=t,pos=snapshot(ctx)}
     end
-    after(TICK_MS,function() watch_stall(s,ctx,token) end)
 end
 
 -- autopilot started because the squad was not advancing: if it loops on FallIn, go back to "move to the door"
@@ -2110,6 +2245,7 @@ local function toggle()
         ctx.smart_task=nil
         ctx.guard_task=nil
         ctx.blue_manual=nil
+        ctx.manual_lock_meta={}
         if mode==MODE_DEFAULT then
             ctx.manual_locks={}  -- mode1 RED never carries a stale mode2 lock
             ctx.manual_message=nil
@@ -2143,6 +2279,11 @@ local function toggle()
                 start_auto(ctx)
                 if ctx.phase=="auto" then after(TICK_MS,function() watch_auto(session,ctx) end) end
             else
+                -- Even a still-active mode-to-mode switch repairs a lost RED loop.
+                -- No duplicate chain: arm_red_dispatch increments stall_token.
+                if ctx.auto_on and ctx.phase=='auto' then
+                    arm_red_dispatch(ctx,'F8 mode switch')
+                end
                 -- The original entry/rescue timers must be rebased so changing
                 -- modes cannot accidentally trigger a false stuck diagnosis.
                 local t=now()
