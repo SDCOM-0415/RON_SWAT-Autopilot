@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.2-sdk-team-enums-native-toast"
+local MOD_VERSION = "1.5.3-independent-red-sweep"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -62,7 +62,7 @@ local STALL_S = 12                  -- auto planner runs after this much genuine
 local SMART_SCAN_S = 6              -- avoid scanning the world on every tick
 local SMART_TASK_S = 26             -- time to let the SWAT perform a task before re-planning
 local SMART_ACTIVITY_GRACE_S = 5     -- do not override an arrest, evidence or breach activity
-local SMART_RANGE = 3000           -- avoid ordering across the whole map (UE units)
+local SMART_RANGE = 3000           -- local preference, RED can extend its sweep after local doors finish
 local SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick
 local SMART_FLOOR_HEIGHT = 230      -- don't mark a different floor as cleared
 local SMART_MAX_ATTEMPTS = 2       -- per door/evidence, prevents repeat loops
@@ -769,6 +769,8 @@ local function validate(ctx)
 end
 
 -- average of the k best (smallest) values: the SWATs that really follow the order
+SWAT_AUTOPILOT_153_ROLES = {}
+
 local function best_mean(vals, k, smallest)
     if #vals == 0 then return nil end
     table.sort(vals, function(x, y) if smallest then return x < y else return x > y end end)
@@ -780,9 +782,11 @@ end
 
 local function mean_distance(ctx, p)
     local v = {}
-    for _, s in ipairs(ctx.swats) do
-        local l = loc(s.pawn)
-        if l then v[#v + 1] = dist(l, p) end
+    local reds=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,"red") or {}
+    local candidates=(#reds>0) and reds or ctx.swats
+    for _, s in ipairs(candidates) do
+        local l=loc(s.pawn)
+        if l then v[#v+1]=dist(l,p) end
     end
     return best_mean(v, split_roles() and 2 or ACTIVE_SWAT, true) or 1e12
 end
@@ -790,9 +794,11 @@ end
 -- average depth of the leading SWATs past the door (positive = inside)
 local function mean_depth(ctx)
     local v = {}
-    for _, s in ipairs(ctx.swats) do
-        local l = loc(s.pawn)
-        if l then v[#v + 1] = (l.X - ctx.dl.X) * ctx.nx + (l.Y - ctx.dl.Y) * ctx.ny end
+    local reds=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,"red") or {}
+    local candidates=(#reds>0) and reds or ctx.swats
+    for _, s in ipairs(candidates) do
+        local l=loc(s.pawn)
+        if l then v[#v+1]=(l.X-ctx.dl.X)*ctx.nx+(l.Y-ctx.dl.Y)*ctx.ny end
     end
     return best_mean(v, split_roles() and 2 or ACTIVE_SWAT, false) or -1e12
 end
@@ -824,6 +830,11 @@ local function start_auto(ctx)
     ctx.auto_on = true
     ctx.phase = "auto"
     ctx.auto_t = now()
+    if split_roles() then
+        local r,b=#SWAT_AUTOPILOT_153_ROLES.team_members(ctx,"red"),#SWAT_AUTOPILOT_153_ROLES.team_members(ctx,"blue")
+        log("[TEAM] native GetTeam membership: RED="..r.." BLUE="..b.."; "..
+            ((r>0 and b>0) and "team-specific positions/activities enabled" or "partial/unknown; distance fallback for missing roles"))
+    end
     ctx.idle_snap = nil
     dump_swats(ctx, "autopilot start")
     after(10000, function() if valid(ctx.pc) and validate(ctx) then dump_swats(ctx, "autopilot +10s") end end)
@@ -990,22 +1001,47 @@ local PERSON_CLASSES = {
     "CyberneticsSuspect_C", "CyberneticsCivilian_C", "BP_Suspect_C", "BP_Civilian_C"
 }
 
-local function command_origin(ctx)
-    local player_pos=loc(ctx.pc.Pawn)
+-- Query the running pawn's reflected ETeamType when available. Do not infer
+-- RED from an officer merely being far from the captain if membership can be read.
+-- If GetTeam() exposes only TT_SQUAD in this build, retain a spatial heuristic.
+SWAT_AUTOPILOT_153_ROLES.swat_role=function(sw)
+    if not sw or not valid(sw.pawn) then return nil end
+    local ok, team=pcall(function() return sw.pawn:GetTeam() end)
+    if not ok then return nil end
+    local decoded=decode_team(team)
+    if split_roles() and decoded==TEAM_RED then return "red" end
+    if split_roles() and decoded==TEAM_BLUE then return "blue" end
+    return nil
+end
+
+SWAT_AUTOPILOT_153_ROLES.team_members=function(ctx,which)
+    local found={}
+    for _,sw in ipairs(ctx.swats or {}) do
+        if SWAT_AUTOPILOT_153_ROLES.swat_role(sw)==which then found[#found+1]=sw end
+    end
+    return found
+end
+
+local function command_origin(ctx,which)
+    which=which or "red"
+    local player_pos=valid(ctx.pc) and loc(ctx.pc.Pawn) or nil
     local entries={}
-    for _,s in ipairs(ctx.swats or {}) do
+    local known=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,which) or {}
+    local source=(#known>0) and known or (ctx.swats or {})
+    for _,s in ipairs(source) do
         local p=loc(s.pawn)
         if p then entries[#entries+1]={pos=p,d=player_pos and dist(p,player_pos) or 0} end
     end
     if #entries==0 then return player_pos end
-    -- With separate RED/BLUE roles, BLUE follows the player while RED advances.
-    -- When game team membership is not exposed, use the two forward-most
-    -- officers (relative to the player) to plan RED tasks, not the full
-    -- four-officer centroid which would pull RED back toward its escort.
-    if split_roles() and #entries>=4 then
-        table.sort(entries,function(a,b) return a.d>b.d end)
+    -- Only use distance as a fallback when a reflected team identity is not
+    -- available. RED tends to be farther ahead; BLUE stays near the captain.
+    if #known==0 and split_roles() then
+        table.sort(entries,function(a,b)
+            if which=="blue" then return a.d<b.d end
+            return a.d>b.d
+        end)
     end
-    local n=split_roles() and math.min(2,#entries) or #entries
+    local n=(#known>0 or not split_roles()) and #entries or math.min(2,#entries)
     local x,y,z=0,0,0
     for i=1,n do
         local p=entries[i].pos
@@ -1088,7 +1124,17 @@ local function scan_world(ctx, t)
         if valid(owner) and not evidence_is_done(comp,owner) then
             local p=loc(owner)
             local n=name(owner):lower()
-            if p and not n:find("collectedevidence",1,true) then
+            local collectable=nil
+            pcall(function() collectable=comp:CanBeCollected() end)
+            local attached=false
+            pcall(function() attached=valid(owner:GetAttachParentActor()) end)
+            -- Never chase helmets, optics, armour or attached SWAT equipment.
+            -- CanBeCollected() is an actual reflected UEvidenceComponent method.
+            local blocked_name=n:find("armour",1,true) or n:find("armor",1,true)
+                or n:find("helmet",1,true) or n:find("nvg",1,true)
+                or n:find("breach",1,true) or n:find("equip",1,true)
+            if p and collectable~=false and not attached and not blocked_name
+                and not n:find("collectedevidence",1,true) then
                 inserted(ctx.smart_evidence,seen_evidence,owner,p,"evidence",name(owner))
             end
         end
@@ -1263,12 +1309,12 @@ local function current_task_result(ctx,t,score,slot_name)
     end
     local report_change=score.rc and task.rc and score.rc>task.rc
     local evidence_change=score.ec and task.ec and score.ec>task.ec
-    if report_change or evidence_change then
-        smartlog(string.format("score progressed after %s: +report=%s +evidence=%s (actor attribution unverified)",
+    if (report_change or evidence_change) and not task.score_change_logged then
+        task.score_change_logged=true
+        smartlog(string.format("global score changed while %s was active: +report=%s +evidence=%s; NOT cancelling this team's order (actor attribution unverified)",
             task.kind,tostring(report_change),tostring(evidence_change)))
-        if task.kind=="search" then ctx.smart_visited[task.id]=true end
-        ctx[slot_name]=nil
-        return false
+        -- BLUE may secure evidence while RED is clearing, or vice versa.
+        -- Global scoring is not proof that the other element completed its task.
     end
     if task.kind=="door" then
         -- A glowstick is a room-level indicator. Being physically past the door
@@ -1280,7 +1326,10 @@ local function current_task_result(ctx,t,score,slot_name)
             return false
         end
         if task.far and t-task.t>=6 then
-            for _,s in ipairs(ctx.swats) do
+            local owner_role=slot_name=="guard_task" and "blue" or "red"
+            local owners=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,owner_role) or {}
+            local candidates=(#owners>0) and owners or ctx.swats
+            for _,s in ipairs(candidates) do
                 local p=loc(s.pawn)
                 if p and dist(p,task.far)<=SMART_ARRIVAL_RANGE then
                     ctx.smart_visited[task.id]=true
@@ -1312,8 +1361,11 @@ smart_dispatch=function(ctx,t,idle)
     end
     scan_world(ctx,t)
     if current_task_result(ctx,t,score) then return false end
-    if t-(ctx.smart_last_meaningful_activity or -1e9)<SMART_ACTIVITY_GRACE_S then return false end
-    local origin=command_origin(ctx)
+    -- Team-specific activity grace: BLUE escort/arrest/evidence MUST NOT block
+    -- RED's search planner. A currently issued RED task still has its own
+    -- SMART_TASK_S timeout and cannot be overwritten while active.
+    if t-((ctx.team_activity_t or {}).red or -1e9)<SMART_ACTIVITY_GRACE_S then return false end
+    local origin=command_origin(ctx,"red")
     if not origin then return false end
     local target
     -- priority: SAFE report candidates -> outstanding evidence -> local sweep
@@ -1324,8 +1376,17 @@ smart_dispatch=function(ctx,t,idle)
     if split_roles() then
         -- RED's primary goal is clearing; in full-auto it also handles
         -- unresolved people/evidence, especially after reachable doors finish.
-        local radius=(mode~=MODE_DEFAULT) and SMART_FULL_RANGE or SMART_RANGE
+        -- Keep clearing even when all remaining doors are beyond 3000 units.
+        -- The nearest valid distant door is chosen only after nearby ones.
+        local radius=SMART_FULL_RANGE
         target=closest_room(ctx,origin,t,radius,"guard_task")
+        if mode==MODE_DEFAULT and target and dist(origin,target.pos)>SMART_RANGE then
+            if t-(ctx.red_extended_log_t or -1e9)>=25 then
+                ctx.red_extended_log_t=t
+                smartlog("[RED] continuing sweep beyond local radius: "..tostring(target.label)..
+                    " at "..math.floor(dist(origin,target.pos)).." units")
+            end
+        end
         if mode==MODE_TEAM_AUTO or mode==MODE_FULL_AUTO then
             if not target then target=closest_target(ctx,origin,ctx.smart_people,t,radius,"guard_task") end
             if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,radius,"guard_task") end
@@ -1347,7 +1408,7 @@ smart_dispatch=function(ctx,t,idle)
     if target then return issue_task(ctx,target,t,score,team_sweep(),"smart_task") end
     if not ctx.smart_no_target_logged or t-ctx.smart_no_target_logged>SMART_LOG_EVERY_S then
         ctx.smart_no_target_logged=t
-        smartlog("no safe nearby task; hold. Glow-marked/visited doors and failed targets are excluded")
+        smartlog("[RED] no eligible doors even at extended range; visited/glow-marked/attempt-limited targets excluded (BLUE escort not blocking planner)")
     end
     return false
 end
@@ -1365,8 +1426,8 @@ local function blue_auto_dispatch(ctx,t)
     local score=score_snapshot(ctx)
     scan_world(ctx,t)
     if current_task_result(ctx,t,score,"guard_task") then return false end
-    if t-(ctx.smart_last_meaningful_activity or -1e9)<SMART_ACTIVITY_GRACE_S then return false end
-    local origin=command_origin(ctx)
+    if t-((ctx.team_activity_t or {}).blue or -1e9)<SMART_ACTIVITY_GRACE_S then return false end
+    local origin=command_origin(ctx,"blue")
     if not origin then return false end
     local radius=(mode~=MODE_DEFAULT) and SMART_FULL_RANGE or SMART_RANGE
     local target=closest_target(ctx,origin,ctx.smart_people,t,radius,"smart_task")
@@ -1386,10 +1447,10 @@ end
 -- A team-level SearchAndSecure may temporarily use both BLUE operators;
 -- this script does not promise a continuously firing individual bodyguard.
 local function is_guard_clearly_busy(ctx,t)
-    if not ctx.last_act then return false end
-    -- Use a short grace for any recently started tactical activity; do not
-    -- interrupt arrest, report, evidence work, firing, breach or other tactics.
-    return t-(ctx.smart_last_meaningful_activity or -1e9)<SMART_ACTIVITY_GRACE_S
+    -- A RED clearing activity must never freeze BLUE escort, and the reverse
+    -- also holds. If the runtime does not report a team for this controller,
+    -- task ownership/cooldown are safer than a global last-activity lock.
+    return t-((ctx.team_activity_t or {}).blue or -1e9)<SMART_ACTIVITY_GRACE_S
 end
 local function guard_rejoin(ctx,t)
     if role_blocked(ctx,"blue") or not split_roles() then return false end
@@ -1402,7 +1463,9 @@ local function guard_rejoin(ctx,t)
     if not blue then return false end
     -- Fall-In is the game's natural cover behaviour; do not fabricate a leader.
     local nearby=0
-    for _,sw in ipairs(ctx.swats or {}) do
+    local blue_members=SWAT_AUTOPILOT_153_ROLES.team_members(ctx,"blue")
+    local candidates=(#blue_members>0) and blue_members or (ctx.swats or {})
+    for _,sw in ipairs(candidates) do
         local p=loc(sw.pawn)
         if p and dist(p,player_pos)<=GUARD_REJOIN_RADIUS then nearby=nearby+1 end
     end
@@ -1576,6 +1639,7 @@ function follow(s, ctx)
         if d <= ARRIVAL_RADIUS and now() - (ctx.count_t or 0) >= 6 then   -- wait until the SWAT count is stable
             log("in front of the door -> entry scenario")
             ctx.phase = "entry"
+            ctx.entry_started_t=now()
             launch_scenario(ctx)
         elseif d > ARRIVAL_RADIUS and now() - ctx.ref_t >= WINDOW_S then
             if d > ctx.ref_d - MIN_PROGRESS then
@@ -1589,6 +1653,11 @@ function follow(s, ctx)
         end
 
     elseif ctx.phase == "entry" then
+        if ctx.entry_started_t and now()-ctx.entry_started_t>=34 then
+            log("[RED] initial entry timeout (34s) -> independent room planner; BLUE escort does not hold RED")
+            start_auto(ctx)
+            return
+        end
         local open = door_open(ctx.door)
         if not open and ctx.rescue then   -- the door closed again: rescue abandoned
             ctx.rescue, ctx.open_t = nil, nil
@@ -1671,6 +1740,8 @@ local function toggle()
         ctx.blue_auto_scan_t=nil
         ctx.guard_last_scan=nil
         ctx.smart_no_target_logged=nil
+        ctx.red_extended_log_t=nil
+        ctx.team_activity_t={}
         ctx.smart_world_t=nil
         ctx.guard_last_task=nil
         ctx.guard_last_order=nil
@@ -1731,19 +1802,35 @@ local function watch_activities()
             if not ctl:find("SWAT") or act:find("^DuelingCombatMove") then return end
             current.last_act = current.last_act or {}
             current.last_act[ctl] = { act = act, t = now() }
-            if act:find("Breach") or act:find("Door") or act:find("Secure")
+            local activity_team=nil
+            -- Existing OnActivityStarted hook; no additional native hooks.
+            for _,sw in ipairs(current.swats or {}) do
+                if name(sw.ctl)==ctl then
+                    activity_team=SWAT_AUTOPILOT_153_ROLES.swat_role(sw)
+                    break
+                end
+            end
+            local meaningful=act:find("Breach") or act:find("Door") or act:find("Secure")
                 or act:find("Evidence") or act:find("Report") or act:find("Arrest")
-                or act:find("Search") or act:find("Collect") then
-                current.smart_last_meaningful_activity = now()
+                or act:find("Search") or act:find("Collect")
+            if meaningful then
+                current.smart_last_meaningful_activity=now() -- diagnostics only
+                if activity_team then
+                    current.team_activity_t=current.team_activity_t or {}
+                    current.team_activity_t[activity_team]=now()
+                end
             end
-
-            if act:find("^TeamBreachAndClear") or act:find("DoorActivity") or act:find("^Breach") or act:find("Stack") then
-                current.activity = true
-            end
-            -- progress: any activity other than plain walking pushes the failure deadline back
-            if not act:find("^MoveToActivity") then
-                current.prog_t = now()
-                current.prog_name = act
+            -- Only RED's activities extend its initial breach deadlines.
+            local owns_red=(not split_roles()) or activity_team=="red"
+            if owns_red then
+                if act:find("^TeamBreachAndClear") or act:find("DoorActivity")
+                    or act:find("^Breach") or act:find("Stack") then
+                    current.activity=true
+                end
+                if not act:find("^MoveToActivity") then
+                    current.prog_t=now()
+                    current.prog_name=act
+                end
             end
         end)
     end)
