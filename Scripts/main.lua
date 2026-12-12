@@ -10,8 +10,8 @@
          preferring unresolved report/evidence tasks and avoiding visited/glow-marked areas.
          Successful score updates are observed, never fabricated.
 
-    Press the toggle key (F8 by default) at any time to take the lead back; press it again to hand
-    the squad back to the AI.
+    Press F8 to cycle four modes. Default: RED sweeps independently while BLUE obeys
+    captain orders and resumes escort / near-captain aftermath after completion.
 
     Safety nets: re-issues the move order if the squad is stuck, tries another scenario if the game
     refuses the order, and runs a "go to the door -> move and clear" cycle if the door is open but
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.5-staged-red-safe-hooks"
+local MOD_VERSION = "1.5.6-independent-red-blue-manual-30s"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -165,13 +165,44 @@ local function discover_roles()
     log("[TEAM] ETeamType not found in running game; using GOLD only rather than applying version-specific values")
     return false
 end
--- Native captain orders set a permanent per-element pause until the next F8
--- OFF -> ON cycle. This is stricter than a small timeout: the captain wins.
-local function captain_lock(ctx,team,method)
-    -- Modes 1/2 obey captain orders. In 3 the player explicitly requests
-    -- unrestrained autonomous routing; mode 4 cannot dispatch commands at all.
-    if not ctx or not enabled or mode == MODE_FULL_AUTO then return end
+SWAT_AUTOPILOT_156_CAPTAIN={}
+-- Captain command policy:
+-- Mode 1: RED ignores the captain; GOLD/RED/BLUE native commands are routed
+-- to BLUE before SWATManager executes. BLUE pauses automatic escort until the
+-- accepted captain command completes. Hold/CoverArea release after 30 seconds.
+-- Mode 2: preserve the previous captain-priority locks until F8 OFF -> ON.
+-- Mode 3: unrestricted automatic tasking; Mode 4: no automatic dispatch.
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_GRACE_S=6
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_QUIET_S=5
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_TIMEOUT_S=38
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_MAX_S=200
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_PERSISTENT_TIMEOUT_S=30 -- Hold/CoverArea resume escort after 30 game seconds
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_POSITION_RADIUS=800
+SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_PERSISTENT={
+    GiveHoldCommand=true,
+    GiveCoverAreaCommand=true,
+}
+local function captain_lock(ctx,team,method,location)
+    if not ctx or not enabled or mode==MODE_FULL_AUTO then return end
     ctx.manual_locks=ctx.manual_locks or {}
+    if mode==MODE_DEFAULT and split_roles() then
+        -- Do not clear/interrupt the RED planner. Command routing happens
+        -- BEFORE this function, in the native UFunction prehook.
+        ctx.manual_locks.red=nil
+        ctx.manual_locks.blue=true
+        ctx.guard_task=nil
+        local t=now()
+        ctx.blue_manual={
+            method=method,origin_team=team,started=t,last_signal=t,
+            observed=false,last_active_t=nil,move_target=location,
+            persistent=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_PERSISTENT[method]==true,
+        }
+        ctx.guard_last_scan=nil
+        ctx.guard_last_order=nil
+        log('[CAPTAIN] mode1 BLUE manual task started: '..method..' requested='..tostring(team)..
+            ' routed=BLUE; RED continues independent sweep')
+        return
+    end
     if not split_roles() or team==TEAM_SQUAD or team==nil then
         ctx.manual_locks.red=true; ctx.manual_locks.blue=true
     elseif team==TEAM_RED then ctx.manual_locks.red=true
@@ -181,11 +212,33 @@ local function captain_lock(ctx,team,method)
     if ctx.manual_locks.blue then ctx.guard_task=nil end
     if not ctx.manual_message or ctx.manual_message~=method then
         ctx.manual_message=method
-        log("[CAPTAIN] external order takes precedence: "..method.." team="..tostring(team).."; affected auto team paused until F8 off/on")
+        log('[CAPTAIN] mode2 external order takes precedence: '..method..' team='..tostring(team)..
+            '; affected autonomous team paused until F8 off/on')
     end
 end
 local function role_blocked(ctx,which)
+    -- A stale lock from mode 2 may never stop RED in mode 1.
+    if mode==MODE_DEFAULT and which=='red' then return false end
     return ctx and ctx.manual_locks and ctx.manual_locks[which]==true
+end
+function SWAT_AUTOPILOT_156_CAPTAIN.hook_location(param)
+    if not param then return nil end
+    local ok,value=pcall(function() return param:get() end)
+    if not ok then return nil end
+    local ok2,pos=pcall(function()
+        local x,y,z=tonumber(value.X),tonumber(value.Y),tonumber(value.Z)
+        if not x or not y or not z then return nil end
+        return {X=x,Y=y,Z=z}
+    end)
+    return ok2 and pos or nil
+end
+function SWAT_AUTOPILOT_156_CAPTAIN.rewrite_native_team(param,expected)
+    if not param then return false,'missing team argument' end
+    local ok,err=pcall(function() param:set(expected) end)
+    if not ok then return false,tostring(err) end
+    -- The value is written into the native UFunction's input buffer; the
+    -- original command runs with the replacement team after this prehook.
+    return true,nil
 end
 local function decode_team(param)
     if param==nil then return nil end
@@ -206,9 +259,9 @@ local function decode_team(param)
     return nil -- conservative: unknown manual command pauses both teams
 end
 local function monitor_captain_commands()
-    -- Exact reflected signature positions from the user's ReadyOrNot.lua SDK:
-    -- 1 = TeamType first, 2 = Target then TeamType, 3 = Target/BreachMethod then TeamType.
-    -- Protect all commonly used native orders, not only the old partial list.
+    -- Exact positions from the user's ReadyOrNot.lua SDK dump. To reduce
+    -- native-hook crash surface, keep a small set of common command hooks.
+    -- Optional wider coverage can be enabled only after stable game testing.
     local team_param={
         GiveMoveCommand=1, GiveSearchAndSecureCommand=1,
         GiveFallInCommand=1, GiveHoldCommand=1, GiveCoverAreaCommand=1,
@@ -220,17 +273,16 @@ local function monitor_captain_commands()
         GiveWedgeDoorCommand=2, GiveRemoveWedgeCommand=2,
         GivePickLockCommand=2, GiveOpenDoorCommand=2, GiveCloseDoorCommand=2,
         GiveDisarmTrapOnDoorCommand=2, GiveDisarmStandaloneTrapCommand=2,
-        GiveDeployNonLethalItemAtTargetCommand=2
+        GiveDeployNonLethalItemAtTargetCommand=2,
+        GiveCheckForTrapsCommand=2, GiveCheckForContactsCommand=2,
     }
     if SWAT_AUTOPILOT_SAFE_HOOK_PROFILE then
-        -- Native hooks are not free: 1.5.4 attached to 22 native commands.
-        -- Keep high-traffic captain actions, prefer fewer hooks while testing stability.
         local essential={
             GiveMoveCommand=true, GiveSearchAndSecureCommand=true,
-            GiveFallInCommand=true, GiveHoldCommand=true,
+            GiveFallInCommand=true, GiveHoldCommand=true, GiveCoverAreaCommand=true,
             GiveBreachAndClearCommand=true, GiveStackUpCommand=true,
             GiveRestrainCommand=true, GiveOpenDoorCommand=true,
-            GiveReportTargetCommand=true, GiveCollectEvidenceCommand=true
+            GiveReportTargetCommand=true, GiveCollectEvidenceCommand=true,
         }
         for method in pairs(team_param) do
             if not essential[method] then team_param[method]=nil end
@@ -238,8 +290,8 @@ local function monitor_captain_commands()
     end
     local registered=0
     for method,index in pairs(team_param) do
-        local path="/Script/ReadyOrNot.SWATManager:"..method
-        local ok=pcall(RegisterHook,path,function(self,first,second,third)
+        local path='/Script/ReadyOrNot.SWATManager:'..method
+        local ok,pre_id=pcall(RegisterHook,path,function(self,...)
             if own_command_depth>0 or not enabled or mode==MODE_FULL_AUTO or not current then return end
             local okself,source=pcall(function() return self:get() end)
             if okself and valid(source) and valid(current.mgr) then
@@ -247,12 +299,40 @@ local function monitor_captain_commands()
                 local okb,b=pcall(function() return tostring(current.mgr:GetFullName()) end)
                 if oka and okb and a~=b then return end
             end
-            local arguments={first,second,third}
-            captain_lock(current,decode_team(arguments[index]),method)
+            local arguments={...}
+            local requested=decode_team(arguments[index])
+            if mode==MODE_DEFAULT and split_roles() then
+                if requested==TEAM_SQUAD or requested==TEAM_RED then
+                    local success,reason=SWAT_AUTOPILOT_156_CAPTAIN.rewrite_native_team(arguments[index],TEAM_BLUE)
+                    if not success then
+                        log('[CAPTAIN][WARN] routing '..method..' to BLUE FAILED ('..tostring(reason)..
+                            '); RED may receive native manual command; no unsafe cancellation attempted')
+                        return
+                    end
+                    log('[CAPTAIN][ROUTE] '..method..' '..tostring(requested)..' -> BLUE ('..tostring(TEAM_BLUE)..')')
+                elseif requested~=TEAM_BLUE then
+                    log('[CAPTAIN][WARN] team unknown for '..method..'; RED isolation cannot be guaranteed')
+                    return
+                end
+                local location=nil
+                if method=='GiveMoveCommand' or method=='GiveSearchAndSecureCommand'
+                    or method=='GiveCoverAreaCommand' then
+                    location=SWAT_AUTOPILOT_156_CAPTAIN.hook_location(arguments[2])
+                elseif method=='GiveBreachAndClearCommand' then
+                    location=SWAT_AUTOPILOT_156_CAPTAIN.hook_location(arguments[4])
+                elseif method=='GiveStackUpCommand' or method=='GiveRestrainCommand'
+                    or method=='GiveOpenDoorCommand' then
+                    location=SWAT_AUTOPILOT_156_CAPTAIN.hook_location(arguments[3])
+                end
+                captain_lock(current,requested,method,location)
+            else
+                captain_lock(current,requested,method)
+            end
         end)
-        if ok then registered=registered+1 end
+        if ok and pre_id~=nil then registered=registered+1 end
     end
-    log("[CAPTAIN] SDK-backed native order hooks registered="..registered.."; non-reflected/modded orders still require F8 manual mode")
+    log('[CAPTAIN] captain command hooks='..registered..' (safe profile='..
+        tostring(SWAT_AUTOPILOT_SAFE_HOOK_PROFILE)..'); mode1 GOLD/RED rerouted to BLUE; mode2 retains captain locks')
 end
 
 -- ---------------------------------------------------------------- F8 indicator on game-native HUD (research-driven)
@@ -467,7 +547,7 @@ local function hud_show_caption(text,mode_number)
     attempt(1)
 end
 local MODE_LABELS={
-    [MODE_DEFAULT]="模式 1/4 · 默认分工 | 红队清房，蓝队掩护队长、处理附近人物和证物",
+    [MODE_DEFAULT]="模式 1/4 · 红队自主清图(忽略队长) | 蓝队服从命令，完成后护航/善后",
     [MODE_TEAM_AUTO]="模式 2/4 · 全队自动 | 两队自主执行，队长指令优先",
     [MODE_FULL_AUTO]="模式 3/4 · 完全自主 | 两队持续清图、上报和收集",
     [MODE_OFF]="模式 4/4 · 完全关闭 | 停止自动派单，队长手动指挥",
@@ -1636,6 +1716,99 @@ local function blue_auto_dispatch(ctx,t)
     return false
 end
 
+-- Release BLUE's manual override only after the actual BLUE activity ends.
+-- This deliberately polls existing CurrentActivity data instead of adding a
+-- global activity-finish native hook (past builds had UE4SS hook crashes).
+function SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,reason)
+    if not ctx.blue_manual then return false end
+    local m=ctx.blue_manual
+    ctx.blue_manual=nil
+    ctx.manual_locks=ctx.manual_locks or {}
+    ctx.manual_locks.blue=nil
+    ctx.guard_task=nil
+    ctx.guard_last_order=nil
+    ctx.guard_last_scan=nil
+    ctx.guard_last_task=nil
+    ctx.blue_replan_after=nil
+    log('[CAPTAIN][BLUE_RESUME] '..m.method..' '..reason..'; restore escort + nearby people/evidence')
+    return true
+end
+function SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t)
+    if mode~=MODE_DEFAULT or not ctx or not ctx.blue_manual then return false end
+    local m=ctx.blue_manual
+    local elapsed=t-m.started
+    if m.persistent then
+        -- Hold and CoverArea have no natural completion. Honour them for at most
+        -- 30 GAME seconds, then restore BLUE escort + captain-local aftermath.
+        -- A subsequent external order starts a fresh 30-second window.
+        local limit=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_PERSISTENT_TIMEOUT_S
+        if elapsed>=limit then
+            return SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,
+                string.format('persistent Hold/CoverArea limit reached (%.0fs)',limit))
+        end
+        return true
+    end
+    local members=SWAT_AUTOPILOT_153_ROLES.team_members(ctx,'blue')
+    local active,observed,total,at_goal=0,m.observed and 1 or 0,0,0
+    for _,sw in ipairs(members) do
+        if valid(sw.ctl) then
+            local ok,a=pcall(function() return sw.ctl.CurrentActivity end)
+            if ok and valid(a) then
+                local text=name(a):lower()
+                local is_work=text:find('move',1,true) or text:find('stack',1,true)
+                    or text:find('breach',1,true) or text:find('door',1,true)
+                    or text:find('arrest',1,true) or text:find('restrain',1,true)
+                    or text:find('search',1,true) or text:find('report',1,true)
+                    or text:find('collect',1,true) or text:find('evidence',1,true)
+                    or text:find('secure',1,true)
+                if is_work then
+                    local done=false
+                    pcall(function() done=(a:IsActivityComplete()==true) end)
+                    if not done then active=active+1 end
+                end
+            end
+        end
+        if m.move_target then
+            local p=loc(sw.pawn)
+            if p then
+                total=total+1
+                if dist(p,m.move_target)<=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_POSITION_RADIUS then at_goal=at_goal+1 end
+            end
+        end
+    end
+    if m.method=='GiveFallInCommand' then
+        local captain=valid(ctx.pc) and loc(ctx.pc.Pawn) or nil
+        if captain then
+            local nearby=0
+            for _,sw in ipairs(members) do
+                local p=loc(sw.pawn)
+                if p and dist(p,captain)<=GUARD_REJOIN_RADIUS then nearby=nearby+1 end
+            end
+            if elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_GRACE_S and #members>0 and nearby>=math.min(2,#members) then
+                return SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,'fall-in completed near captain')
+            end
+        end
+    end
+    if m.method=='GiveMoveCommand' and m.move_target and elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_GRACE_S
+        and total>0 and at_goal>=math.min(2,total) and active==0 then
+        return SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,'move destination reached')
+    end
+    if elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_GRACE_S and observed>0 and active==0
+        and t-(m.last_active_t or m.last_signal or m.started)>=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_QUIET_S then
+        return SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,'observed BLUE native activity finished')
+    end
+    -- If the game refused the manual command, it must not suppress escort
+    -- permanently. Never interpret a submitted command as accepted without
+    -- seeing an actual AI activity or destination arrival.
+    if not m.observed and elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_START_TIMEOUT_S then
+        return SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,'no native BLUE activity detected (timeout)')
+    end
+    if elapsed>=SWAT_AUTOPILOT_156_CAPTAIN.BLUE_MANUAL_MAX_S and active==0 then
+        return SWAT_AUTOPILOT_156_CAPTAIN.release_blue_manual(ctx,t,'safe maximum wait elapsed with no active work')
+    end
+    return true
+end
+
 -- ---------------------------------------------------------------- BLUE escort / aftermath element
 -- One team follows and covers the player, only working on safe, local people
 -- and evidence. The game owns combat, ROE, arrests and actual interactions.
@@ -1727,6 +1900,10 @@ local function guard_dispatch(ctx,t)
 end
 local function guard_watch(s,ctx)
     if s~=session or ctx~=current or not validate(ctx) then return end
+    if enabled and split_roles() then
+        local t=now()
+        if mode==MODE_DEFAULT then SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t) end
+    end
     if enabled and split_roles() and not role_blocked(ctx,"blue") then
         local t=now()
         if mode==MODE_DEFAULT then
@@ -1744,6 +1921,7 @@ function watch_stall(s, ctx, token)
     if s~=session or ctx.stall_token~=token or not ctx.auto_on or not enabled then return end
     if not validate(ctx) or not name(ctx.pc.Pawn):find("^BasePlayer") then return end
     local t=now()
+    if mode==MODE_DEFAULT then SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t) end
     local sn=ctx.stall_snap
     -- Planner owns order pacing; it can issue a safe task before the squad
     -- becomes fully stuck. Active native tasks have their own timeout/grace.
@@ -1931,6 +2109,11 @@ local function toggle()
         -- Do not allow an active autonomous task to leak between policies.
         ctx.smart_task=nil
         ctx.guard_task=nil
+        ctx.blue_manual=nil
+        if mode==MODE_DEFAULT then
+            ctx.manual_locks={}  -- mode1 RED never carries a stale mode2 lock
+            ctx.manual_message=nil
+        end
         ctx.smart_scan_t=nil
         ctx.blue_auto_scan_t=nil
         ctx.guard_last_scan=nil
@@ -2015,6 +2198,19 @@ local function watch_activities()
                 if activity_team then
                     current.team_activity_t=current.team_activity_t or {}
                     current.team_activity_t[activity_team]=now()
+                end
+            end
+            if activity_team=='blue' and current.blue_manual and mode==MODE_DEFAULT then
+                local m=current.blue_manual
+                local started=now()
+                if started>=m.started then
+                    local command_activity=meaningful or act:find('Move',1,true)
+                        or act:find('Stack',1,true) or act:find('Fallin',1,true)
+                    if command_activity then
+                        m.observed=true
+                        m.last_active_t=started
+                        m.last_signal=started
+                    end
                 end
             end
             -- Only RED's activities extend its initial breach deadlines.
@@ -2122,9 +2318,10 @@ start_mission = function(s)
                 }
                 current = ctx
                 ctx.manual_locks={}
+                ctx.blue_manual=nil
                 if split_roles() then
                     if mode==MODE_DEFAULT then
-                        log("[TEAM] mode1: RED breach/clear, BLUE escort and near-captain aftermath")
+                        log("[TEAM] mode1: RED independent (captain GOLD/RED rerouted); BLUE manual until finished, then escort + aftermath")
                     else
                         log("[TEAM] mode"..mode..": RED enters; both teams operate independently afterwards")
                         own_order(function() mgr:GiveMoveCommand(team_guard(),point) end)
