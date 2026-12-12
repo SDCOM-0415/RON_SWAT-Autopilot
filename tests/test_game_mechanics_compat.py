@@ -11,7 +11,7 @@ class GameMechanicsCompatibilityTest(unittest.TestCase):
     def test_safe_actor_tasks_not_gated_by_score(self):
         self.assertIn('target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task",skip_blue)',self.source)
         self.assertIn('target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task",skip_blue)',self.source)
-        self.assertIn('local item=safe_local(ctx.smart_people) or safe_local(ctx.smart_evidence)',self.source)
+        self.assertIn('local item,pending=SWAT_AUTOPILOT_1518_AFTERMATH.pick',self.source)
         self.assertNotIn('if not target and score.ep~=0',self.source)
 
     def test_unidentified_objectives_do_not_trigger_unbounded_search(self):
