@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.1-researched-native-hud-overlay"
+local MOD_VERSION = "1.5.2-sdk-team-enums-native-toast"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -144,29 +144,18 @@ end
 local function discover_roles()
     if roles_checked then return split_roles() end
     roles_checked=true
-    local paths={"/Script/ReadyOrNot.ETeamType", "/Script/ReadyOrNot.ESWATTeamType", "/Script/ReadyOrNot.ESWATTeam"}
-    for _,path in ipairs(paths) do
-        local ok,e=pcall(StaticFindObject,path)
-        if ok and e~=nil then
-            local r,b,g=nil,nil,nil
-            local worked,err=pcall(function()
-                e:ForEachName(function(k,v)
-                    local n=tostring(k:ToString()):upper()
-                    if n:match("RED$") or n:match("_RED$") then r=v end
-                    if n:match("BLUE$") or n:match("_BLUE$") then b=v end
-                    if n:find("SQUAD",1,true) or n:find("GOLD",1,true) then g=v end
-                    return false
-                end)
-            end)
-            if worked and type(r)=="number" and type(b)=="number" and r~=b and r~=g and b~=g then
-                TEAM_RED,TEAM_BLUE=r,b
-                log(string.format("[TEAM] reflected ETeamType: RED=%s BLUE=%s GOLD=%s (%s)",tostring(r),tostring(b),tostring(g),path))
-                return true
-            end
-            log("[TEAM] enum found but RED/BLUE unresolved: "..path.." ("..tostring(err)..")")
-        end
+    -- Grounded in the user's live 2026-12-12 UE4SS SDK dump:
+    -- types/ReadyOrNot_enums.lua -> ETeamType:
+    -- TT_NONE=0, TT_SERT_RED=1, TT_SERT_BLUE=2, TT_SQUAD=5.
+    -- The old UEnum:ForEachName() path threw LUA_ERRRUN on UE4SS 4.0.0;
+    -- this current-build mapping avoids calling that broken binding.
+    local ok,enum=pcall(StaticFindObject,"/Script/ReadyOrNot.ETeamType")
+    if ok and enum~=nil then
+        TEAM_RED,TEAM_BLUE=1,2
+        log("[TEAM] SDK verified: RED=1 (TT_SERT_RED), BLUE=2 (TT_SERT_BLUE), GOLD=5 (TT_SQUAD); enum object present")
+        return true
     end
-    log("[TEAM] cannot safely discover RED/BLUE; keeping vanilla GOLD commands (no unsupported numeric guesses)")
+    log("[TEAM] ETeamType not found in running game; using GOLD only rather than applying version-specific values")
     return false
 end
 -- Native captain orders set a permanent per-element pause until the next F8
@@ -210,36 +199,46 @@ local function decode_team(param)
     return nil -- conservative: unknown manual command pauses both teams
 end
 local function monitor_captain_commands()
-    -- These are the documented/reflected native methods used by the game UI.
-    -- Some builds expose extra forms that will be registered when available.
-    local methods={"GiveMoveCommand","GiveSearchAndSecureCommand","GiveBreachAndClearCommand",
-       "GiveFallInCommand","GiveFallinCommand","GiveCoverCommand","GiveHoldCommand",
-       "GiveStackUpCommand","GiveArrestCommand","GiveReportCommand","GiveInteractCommand",
-       "GiveWedgeCommand","GiveExecuteCommand"}
+    -- Exact reflected signature positions from the user's ReadyOrNot.lua SDK:
+    -- 1 = TeamType first, 2 = Target then TeamType, 3 = Target/BreachMethod then TeamType.
+    -- Protect all commonly used native orders, not only the old partial list.
+    local team_param={
+        GiveMoveCommand=1, GiveSearchAndSecureCommand=1,
+        GiveFallInCommand=1, GiveHoldCommand=1, GiveCoverAreaCommand=1,
+        GiveDropChemlightAtLocation=1, GiveDeployShield=1,
+        GiveDeployGrenadeAtLocation=1,
+        GiveBreachAndClearCommand=3,
+        GiveStackUpCommand=2, GiveScanDoorCommand=2, GiveRestrainCommand=2,
+        GiveReportTargetCommand=2, GiveCollectEvidenceCommand=2,
+        GiveWedgeDoorCommand=2, GiveRemoveWedgeCommand=2,
+        GivePickLockCommand=2, GiveOpenDoorCommand=2, GiveCloseDoorCommand=2,
+        GiveDisarmTrapOnDoorCommand=2, GiveDisarmStandaloneTrapCommand=2,
+        GiveDeployNonLethalItemAtTargetCommand=2
+    }
     local registered=0
-    for _,method in ipairs(methods) do
+    for method,index in pairs(team_param) do
         local path="/Script/ReadyOrNot.SWATManager:"..method
         local ok=pcall(RegisterHook,path,function(self,first,second,third)
-            if own_command_depth>0 or not enabled or mode == MODE_FULL_AUTO or not current then return end
+            if own_command_depth>0 or not enabled or mode==MODE_FULL_AUTO or not current then return end
             local okself,source=pcall(function() return self:get() end)
             if okself and valid(source) and valid(current.mgr) then
                 local oka,a=pcall(function() return tostring(source:GetFullName()) end)
                 local okb,b=pcall(function() return tostring(current.mgr:GetFullName()) end)
                 if oka and okb and a~=b then return end
             end
-            local team=nil
-            -- For door commands, first argument is the Door; ETeamType is third.
-            if method=="GiveBreachAndClearCommand" then team=decode_team(third)
-            else team=decode_team(first) end
-            captain_lock(current,team,method)
+            local arguments={first,second,third}
+            captain_lock(current,decode_team(arguments[index]),method)
         end)
         if ok then registered=registered+1 end
     end
-    log("[CAPTAIN] native order hooks registered="..registered.."; unhookable/modded commands may still require F8 manual mode")
+    log("[CAPTAIN] SDK-backed native order hooks registered="..registered.."; non-reflected/modded orders still require F8 manual mode")
 end
 
 -- ---------------------------------------------------------------- F8 indicator on game-native HUD (research-driven)
--- FSubtitleManager::QueueSubtitles is a native C++ API, NOT a reflected UObject
+-- SDK now confirms /Script/ReadyOrNot.SubtitlesStatics:PlaySubtitles
+-- is reflected; literal-text behavior remains UNVERIFIED. This release uses
+-- verified HUD AddToast first and the established UMG Overlay as fallback.
+-- FSubtitleManager::QueueSubtitles is still a native C++ API, not a reflected UObject
 -- call.  Public ReadyOrNot-MissionObjectiveCounter source verifies this game's
 -- W_HumanCharacter_HUD_V2_C.CanvasPanel_Root is a UOverlay and demonstrates
 -- attaching UMG widgets to it on the game thread.  This is deliberately a
@@ -381,7 +380,22 @@ local function hud_attach()
     log('[SUBTITLE] ready: native game HUD Overlay caption, bottom-centre (separate from dialogue subtitles)')
     return true
 end
+-- Preferred visible mode feedback: the game's own W_HumanCharacter_HUD_V2_C
+-- exposes AddToast(FString), verified in the user's SDK. It is native HUD
+-- notification, NOT the voice subtitle queue. If it fails, keep old overlay.
+local function hud_show_native_toast(text)
+    local hud = hud_find()
+    if not valid(hud) then return false end
+    local ok,err=pcall(function() hud:AddToast(text) end)
+    if ok then
+        log('[SUBTITLE] native RoN HUD AddToast submitted (actual screen visibility unverified)')
+        return true
+    end
+    hud_warn('AddToast unavailable: '..tostring(err)..'; falling back to Overlay')
+    return false
+end
 local function hud_show_caption(text,mode_number)
+    if hud_show_native_toast(text) then return end
     hud_toast.serial=hud_toast.serial+1
     local serial=hud_toast.serial
     local palette={
