@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.12 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.13 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.12-open-door-nav-recovery"
+local MOD_VERSION = "1.5.13-staging-traverse-recovery"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -72,6 +72,7 @@ SWAT_AUTOPILOT_SWEEP_CFG={
     -- keeps the full 6 second staging safeguard.
     stage_open_min_s=2, stage_progress_max_s=88, stage_member_stall_s=12,
     stage_member_move_eps=75, stage_tactical_stall_s=29,
+    stage_retry_grace_s=7, -- one confirmed move retry gets bounded time before FAST abort
     -- Evaluate disabled stack-up on all loaded candidates; cache native results.
     stack_precheck_radius=math.huge,
     breach_max_s=32, breach_settle_s=9, breach_motion_stall_s=17,
@@ -83,9 +84,9 @@ SWAT_AUTOPILOT_SWEEP_CFG={
     door_failure_base_s=70, door_failure_max_s=420,
     -- Only traverse a FAR-side point when the native door confirms it is open.
     open_door_traverse_s=18, open_after_breach_s=11,
-    open_door_offset=275, open_door_retry_s=12, open_door_retry_timeout_s=13,
-    open_door_tactical_grace_s=28, open_door_motion_eps=75,
-    open_door_traverse_max_s=37, open_door_exhaust_after=2,
+    open_door_offset=180, open_door_retry_s=8, open_door_retry_timeout_s=10,
+    open_door_tactical_grace_s=23, open_door_motion_eps=75,
+    open_door_traverse_max_s=30, open_door_exhaust_after=2,
     open_door_priority_penalty=520
 }
 SWAT_AUTOPILOT_SAFE_HOOK_PROFILE=true -- reduce native hook surface during crash isolation
@@ -1662,6 +1663,7 @@ function SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,role,task,t)
     local members=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,role) or (ctx.swats or {})
     task.stage_member_samples=task.stage_member_samples or {}
     local stationary,observed,moving,tactical_wait=0,0,0,0
+    local details={}
     local cfg=SWAT_AUTOPILOT_SWEEP_CFG
     for i,sw in ipairs(members) do
         local p=loc(sw.pawn)
@@ -1678,19 +1680,34 @@ function SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,role,task,t)
             end
             local target_dist=dist(p,task.pos)
             local stopped_for=t-(prev.motion_t or task.t)
+            local state='READY'
             if target_dist>cfg.stage_ready_radius and stopped_for>=cfg.stage_member_stall_s then
                 local tactical=SWAT_AUTOPILOT_1512_NAV.tactical(sw)
                 if tactical and stopped_for<cfg.stage_tactical_stall_s then
                     tactical_wait=tactical_wait+1
+                    state='TACTICAL'
                 else
                     stationary=stationary+1
+                    state='STALLED'
                 end
             elseif target_dist>cfg.stage_ready_radius then
                 moving=moving+1
+                state='PENDING'
             end
+            details[#details+1]=string.format('%d:%s dist=%.0f idle=%.1f',i,state,target_dist,stopped_for)
         end
     end
+    -- A diagnostic snapshot, not evidence of genuine NavMesh progress.
+    task.stage_member_diag=table.concat(details,'; ')
     return stationary,observed,moving,tactical_wait
+end
+
+function SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,role,t,within,total,nearest,
+    stationary,tactical_wait,motion_idle,reason)
+    smartlog(string.format('[NAV][STAGE_DIAG] %s door=%s reason=%s age=%.1f near=%d/%d closest=%.0f idle=%.1f stationary=%d tactical=%d retry=%s members={%s}',
+        role,tostring(task.label),reason,t-(task.t or t),within,total,nearest or -1,
+        motion_idle,stationary,tactical_wait,tostring(task.move_retry_t~=nil),
+        task.stage_member_diag or 'unavailable'))
 end
 
 local function issue_task(ctx,item,t,score,team,slot_name)
@@ -1861,25 +1878,39 @@ local function current_task_result(ctx,t,score,slot_name)
             task.tactical_log_t=t
             smartlog('[NAV][TACTICAL_PAUSE] '..owner_role..' activity active outside staging area; bounded grace, no forced move override: '..tostring(task.label))
         end
-        -- Only truly idle members cause the quick abort. Combat/cover/arrest
-        -- has a bounded longer grace, but does not exempt stuck AI forever.
-        if observed>0 and stationary>0 and age>=SWAT_AUTOPILOT_SWEEP_CFG.stage_member_stall_s then
+        local cfg=SWAT_AUTOPILOT_SWEEP_CFG
+        -- Give one real native movement retry before declaring a straggler
+        -- irrecoverable. Never override combat/cover/arrest to force movement.
+        if motion_idle>=cfg.stage_retry_s and not task.move_retried and tactical_wait==0 then
+            task.move_retried=true
+            local ok=own_order(function() ctx.mgr:GiveMoveCommand(task.team,task.pos) end)
+            if ok then task.move_retry_t=t end
+            SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
+                stationary,tactical_wait,motion_idle,ok and 'MOVE_RETRY' or 'MOVE_RETRY_ERROR')
+        end
+        local retry_grace=task.move_retry_t and (t-task.move_retry_t)<cfg.stage_retry_grace_s
+            and age<cfg.stage_progress_max_s
+        -- Fix v1.5.12: a tactical member and an idle partner must not cancel
+        -- the entire task during the SAME tactical grace tick.
+        if observed>0 and stationary>0 and tactical_wait==0 and not retry_grace
+            and age>=cfg.stage_member_stall_s then
+            SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
+                stationary,tactical_wait,motion_idle,'MEMBER_STALLED')
             return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,
                 '[FAST] required team member stationary outside staging range')
         end
-        if task.initial_dist and task.initial_dist>1100 and tactical_wait==0
-            and motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.remote_door_stall_s then
+        if task.initial_dist and task.initial_dist>1100 and tactical_wait==0 and not retry_grace
+            and motion_idle>=cfg.remote_door_stall_s then
+            SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
+                stationary,tactical_wait,motion_idle,'REMOTE_STALLED')
             return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,
                 '[FAST] remote door no member movement')
         end
-        if motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.stage_retry_s and not task.move_retried and tactical_wait==0 then
-            task.move_retried=true
-            local ok=own_order(function() ctx.mgr:GiveMoveCommand(task.team,task.pos) end)
-            smartlog(string.format('[FAST] one safe move retry=%s door=%s near=%d/%d closest=%.0f',
-                tostring(ok),task.label,within,total,nearest or -1))
+        local deadline=math.min(task.timeout,cfg.stage_max_wait_s)
+        if tactical_wait>0 then deadline=math.max(deadline,cfg.stage_tactical_stall_s+6) end
+        if retry_grace then
+            deadline=math.max(deadline,task.move_retry_t-task.t+cfg.stage_retry_grace_s)
         end
-        local deadline=math.min(task.timeout,SWAT_AUTOPILOT_SWEEP_CFG.stage_max_wait_s)
-        if tactical_wait>0 then deadline=math.max(deadline,SWAT_AUTOPILOT_SWEEP_CFG.stage_tactical_stall_s+6) end
         local still_moving=(observed>0 and stationary==0
             and motion_idle<SWAT_AUTOPILOT_SWEEP_CFG.stage_member_stall_s)
         -- Keep a real cross-floor/long-route march going (max 88s), but
@@ -1890,14 +1921,16 @@ local function current_task_result(ctx,t,score,slot_name)
                 smartlog(string.format('[FAST][MOVING] %s approaching %s members=%d/%d moving=%d; safely extending active travel',
                     owner_role,task.label,within,total,moving))
             end
-        elseif (motion_idle>=SWAT_AUTOPILOT_SWEEP_CFG.nav_stall_s and tactical_wait==0)
+        elseif (motion_idle>=cfg.nav_stall_s and tactical_wait==0 and not retry_grace)
             or age>=deadline then
+            SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
+                stationary,tactical_wait,motion_idle,'APPROACH_TIMEOUT')
             return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,'approach stalled/no arrival')
         end
         if t-(task.last_stage_log or task.t)>=12 then
             task.last_stage_log=t
-            smartlog(string.format("[STAGE] %s approaching %s: %d/%d near, closest=%.0f",
-                owner_role,task.label,within,total,nearest or -1))
+            SWAT_AUTOPILOT_1511_FAST.stage_diagnostic(task,owner_role,t,within,total,nearest,
+                stationary,tactical_wait,motion_idle,'APPROACH')
         end
         return true
     end
@@ -2034,10 +2067,11 @@ local function current_task_result(ctx,t,score,slot_name)
         end
         if idle>=cfg.open_door_retry_s and not task.traverse_fallback then
             task.traverse_fallback=true
-            -- GiveSearchAndSecure is a supported native squad command and can
-            -- choose its own search points instead of forcing an aiming anchor.
+            -- Never reuse the extended point that just failed GiveMoveCommand.
+            -- The native search command gets the distinct far-side threat
+            -- anchor (still not a NavMesh reachability guarantee).
             local ok,err=own_order(function()
-                ctx.mgr:GiveSearchAndSecureCommand(task.team,task.traverse_target or task.far,false)
+                ctx.mgr:GiveSearchAndSecureCommand(task.team,task.far,false)
             end)
             if ok then
                 task.t=t
@@ -2045,7 +2079,7 @@ local function current_task_result(ctx,t,score,slot_name)
                 task.traverse_members=nil
                 task.last_motion_t=t
                 SWAT_AUTOPILOT_1512_NAV.traverse_motion(ctx,role,task,t)
-                smartlog('[NAV][TRAVERSE_SECURE] '..tostring(task.label)..' motion stalled; one native SearchAndSecure alternative (NOT cleared)')
+                smartlog('[NAV][TRAVERSE_SECURE] '..tostring(task.label)..' motion stalled; far-side anchor fallback (NOT cleared)')
                 return true
             end
             smartlog('[NAV][TRAVERSE_SECURE_ERROR] '..tostring(task.label)..' '..tostring(err))
