@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.18 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.19 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.18-local-aftermath-priority"
+local MOD_VERSION = "1.5.19-report-before-restraint"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -1377,7 +1377,8 @@ end
 local function inserted(target, seen, obj, pos, kind, label)
     local id=object_id(obj)
     if not id or not pos then return end
-    -- A restrained person may still need a separate report afterwards.
+    -- Keep report and restraint task identities separate; reporting is a prerequisite
+    -- for restraint, not an action to schedule afterward.
     if kind=='restrain' then id=id..':restrain' end
     if seen[id] then return end
     seen[id]=true
@@ -1465,19 +1466,24 @@ local function scan_world(ctx, t)
                     ctx.smart_active_suspects[#ctx.smart_active_suspects+1]=position
                 end
             end
-            -- Cuffing and reporting are separate object states. Do not tell a
-            -- team to arrest an armed/unconfirmed suspect or a confirmed corpse.
-            if arrested~=true and dead~=true
+            -- Report confirmed safe people FIRST, then restrain living compliant
+            -- people. Never infer that cuffing happened from a report or that a
+            -- report happened from a cuff. A surrendered person is reportable
+            -- even before being cuffed (the in-game prerequisite requested by
+            -- the maintainer); unknown report state fails closed for restraint.
+            local safe_person=(dead==true or incapacitated==true
+                or arrested==true or surrendered==true)
+            if reported~=true and safe_person then
+                inserted(ctx.smart_people,seen_people,person,position,'report',item.short)
+            elseif reported==true and arrested~=true and dead~=true
                 and (surrendered==true or incapacitated==true) then
                 inserted(ctx.smart_restrain,seen_restrain,person,position,'restrain',item.short)
-            elseif reported~=true and (dead==true or incapacitated==true or arrested==true) then
-                inserted(ctx.smart_people,seen_people,person,position,'report',item.short)
             end
         end
     end
     if not ctx.smart_classes_logged then
         ctx.smart_classes_logged=true
-        smartlog('[PRIORITY] clear threats > restrain/rescue > report > evidence; only native AI applies combat and arrest rules')
+        smartlog('[PRIORITY] clear threats > report > restrain/rescue > evidence; only native AI applies combat and arrest rules')
         smartlog(string.format("discovery: glowsticks=%d evidence=%d restrain=%d reportable=%d",
             #ctx.smart_glows,#ctx.smart_evidence,#ctx.smart_restrain,#ctx.smart_people))
         if #ctx.smart_glows==0 then
@@ -1594,8 +1600,8 @@ local function closest_target(ctx, origin, list, t, avoid_slot, skip)
 end
 
 
--- v1.5.18: after observed threat reduction, prioritize person control and
--- report BEFORE physical evidence, regardless of who neutralized the suspect.
+-- v1.5.19: after observed threat reduction, REPORT before restraining,
+-- then collect physical evidence regardless of who neutralized a suspect.
 -- This is a proximity pocket, NOT a reliable room ID or proof all threats died.
 SWAT_AUTOPILOT_1518_AFTERMATH={}
 function SWAT_AUTOPILOT_1518_AFTERMATH.safe_anchors(ctx,origin)
@@ -1638,13 +1644,13 @@ function SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,t,avoid_slot,skip,limit)
     local pending=0
     -- Evaluate nearby threats once, not once for every evidence/actor pair.
     local safe=SWAT_AUTOPILOT_1518_AFTERMATH.safe_anchors(ctx,origin)
-    -- Cleanup follows the in-game tactical workflow: clear threats first
-    -- (no active suspect near this pocket), then restrain/rescue, then report,
-    -- and only then collect physical evidence. A cooldown or manual handoff
+    -- Cleanup follows the maintainer's observed in-game prerequisite:
+    -- clear threats, then REPORT, then restrain/rescue, lastly evidence.
+    -- A cooldown or manual handoff
     -- in a higher-priority group cannot silently promote evidence.
     -- All actor completion remains verified individually, not by global score.
     local high_priority_seen=false
-    for _,list in ipairs({ctx.smart_restrain or {},ctx.smart_people or {},ctx.smart_evidence or {}}) do
+    for _,list in ipairs({ctx.smart_people or {},ctx.smart_restrain or {},ctx.smart_evidence or {}}) do
         local best,best_dist=nil,nil
         local group_pending=0
         for _,item in ipairs(list) do
@@ -1675,7 +1681,7 @@ function SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,t,avoid_slot,skip,limit)
         if not ctx.aftermath_hold_times[lease] then ctx.aftermath_hold_times[lease]=t end
         if t-(ctx.aftermath_log_t or -1e9)>=cfg.aftermath_log_s then
             ctx.aftermath_log_t=t
-            smartlog(string.format('[AFTERMATH][LOCAL] observed pending=%d chosen=%s; clear threats > restrain > report > evidence; no all-clear inference',
+            smartlog(string.format('[AFTERMATH][LOCAL] observed pending=%d chosen=%s; clear threats > report > restrain > evidence; no all-clear inference',
                 pending,selected and tostring(selected.kind) or 'COOLDOWN'))
         end
     else
@@ -2203,6 +2209,21 @@ local function issue_task(ctx,item,t,score,team,slot_name)
     local owner_role=slot_name=="guard_task" and "blue" or "red"
     local origin=command_origin(ctx,owner_role)
     if not valid(ctx.mgr) or not item.pos then return false end
+    -- Recheck at DISPATCH as well as during scanning: an old cached restraint
+    -- candidate must never bypass the prerequisite report on this actor.
+    -- Only report-confirmed, still living and compliant persons are eligible.
+    if item.kind=='restrain' then
+        local obj=item.obj
+        if not valid(obj)
+            or known_flag(obj,{"bHasBeenReported","bIsReported","bReported","bWasReported"})~=true
+            or known_flag(obj,{"bIsDead","bDead"})==true
+            or (known_flag(obj,{"bIsSurrendered","bSurrendered","bHasSurrendered","bIsCompliant"})~=true
+                and known_flag(obj,{"bIsIncapacitated","bIncapacitated","bIsUnconscious"})~=true) then
+            ctx.smart_world_t=nil
+            smartlog('[AFTERMATH][REPORT_REQUIRED] restraint deferred until actor report and safe state confirmed: '..tostring(item.label))
+            return false
+        end
+    end
     local initial_dist=(origin and item.pos) and dist(origin,item.pos) or 0
     local used="GiveSearchAndSecureCommand"
     local ok,err,step
@@ -2517,6 +2538,16 @@ local function current_task_result(ctx,t,score,slot_name)
     end
     -- A component/object transition is stronger evidence for this SPECIFIC
     -- target than a global scoring count, which GameMechanics may reshape.
+    -- Compatibility guard: if another mod or a game transition resets the
+    -- actor's reported state mid-task, stop our restraint planning and re-scan.
+    -- Native AI activity cannot be cancelled safely from this observer.
+    if task.kind=='restrain' and known_flag(task.obj,
+        {"bHasBeenReported","bIsReported","bReported","bWasReported"})~=true then
+        ctx.smart_world_t=nil
+        ctx[slot_name]=nil
+        smartlog('[AFTERMATH][REPORT_REQUIRED] report state lost during restraint task: '..tostring(task.label))
+        return false
+    end
     if task.kind=='restrain' and known_flag(task.obj,{"bIsDead","bDead"})==true then
         -- A newly deceased suspect is no longer a restraint target; re-scan
         -- for the still-required body report without claiming arrest success.
@@ -2528,8 +2559,8 @@ local function current_task_result(ctx,t,score,slot_name)
         {"bIsArrested","bArrested","bHandcuffed","bIsHandcuffed","bIsRestrained"})==true then
         ctx.smart_resolved=ctx.smart_resolved or {}
         ctx.smart_resolved[task.id]=true -- id suffix; separate report task remains eligible
-        ctx.smart_world_t=nil -- refresh to discover the newly reportable person
-        smartlog('[AFTERMATH][RESTRAIN_CONFIRMED] '..tostring(task.label)..'; re-scan for report')
+        ctx.smart_world_t=nil -- refresh any remaining local aftermath tasks
+        smartlog('[AFTERMATH][RESTRAIN_CONFIRMED] '..tostring(task.label)..'; continue remaining aftermath tasks')
         ctx[slot_name]=nil
         return false
     end
@@ -2538,7 +2569,7 @@ local function current_task_result(ctx,t,score,slot_name)
         ctx.smart_resolved=ctx.smart_resolved or {}
         ctx.smart_resolved[task.id]=true
         ctx.smart_world_t=nil
-        smartlog("[COMPAT] actor reports confirmed state: "..tostring(task.label))
+        smartlog("[AFTERMATH][REPORT_CONFIRMED] actor reported; scan for pending restraint: "..tostring(task.label))
         ctx[slot_name]=nil
         return false
     end
@@ -2817,9 +2848,9 @@ smart_dispatch=function(ctx,t,idle)
         -- Clearing doors is an auxiliary action for reaching/discovering more
         -- reportable persons and evidence.
         if not target then
-            target=closest_target(ctx,origin,ctx.smart_restrain,t,"guard_task",skip_blue)
+            target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task",skip_blue)
         end
-        if not target then target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task",skip_blue) end
+        if not target then target=closest_target(ctx,origin,ctx.smart_restrain,t,"guard_task",skip_blue) end
         if not target then
             target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task",skip_blue)
         end
@@ -2851,8 +2882,8 @@ smart_dispatch=function(ctx,t,idle)
     else
         -- RED/BLUE team enum unavailable: dispatch through GOLD only once.
         -- No guessed team IDs and no second simultaneous BLUE command.
-        if not target then target=closest_target(ctx,origin,ctx.smart_restrain,t) end
         if not target then target=closest_target(ctx,origin,ctx.smart_people,t) end
+        if not target then target=closest_target(ctx,origin,ctx.smart_restrain,t) end
         if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
         if not target then target=closest_room(ctx,origin,t) end
         if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
@@ -2891,8 +2922,8 @@ local function blue_auto_dispatch(ctx,t)
     if not origin then return false end
     local target,pending=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,t,'smart_task')
     if not target and SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,pending,t,'smart_task') then return false end
-    if not target then target=closest_target(ctx,origin,ctx.smart_restrain,t,"smart_task") end
     if not target then target=closest_target(ctx,origin,ctx.smart_people,t,"smart_task") end
+    if not target then target=closest_target(ctx,origin,ctx.smart_restrain,t,"smart_task") end
     if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"smart_task") end
     if target and target.kind~='door' and not target.aftermath
         and dist(origin,target.pos)>SWAT_AUTOPILOT_SWEEP_CFG.remote_objective_prefer_door then
@@ -3222,11 +3253,11 @@ local function guard_dispatch(ctx,t)
     local item,pending=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,player_pos,t,'smart_task',nil,GUARD_TASK_RADIUS)
     if not item and SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,pending,t,'smart_task') then
         -- Keep BLUE available for captain protection and dynamic rejoin,
-        -- but do not promote evidence while cuffs/reports are pending.
+        -- but do not promote cuffs/evidence while reports are pending.
         return guard_rejoin(ctx,t)
     end
-    if not item then item=safe_local(ctx.smart_restrain) end
     if not item then item=safe_local(ctx.smart_people) end
+    if not item then item=safe_local(ctx.smart_restrain) end
     if not item then item=safe_local(ctx.smart_evidence) end
     if item then
         -- Explicitly favour maintaining escort proximity over remote tasks.

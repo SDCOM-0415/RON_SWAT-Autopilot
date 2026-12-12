@@ -1,4 +1,4 @@
-"""v1.5.18 region cleanup priority with source-extracted Lua runtime scenarios.
+"""Regression for v1.5.19 correction of v1.5.18 local cleanup order.
 
 No game assets, no weapon or damage hooks, no direct arrests/score mutation.
 """
@@ -70,14 +70,13 @@ people={{id=body.id,short=body.label,obj=body},{id=compliant.id,short=compliant.
 local ctx={smart_attempts={}}
 scan_world(ctx,12)
 check(#ctx.smart_evidence==2,'all collectible dropped weapons regardless shooter')
-check(#ctx.smart_people==1,'dead person needs report')
-check(#ctx.smart_restrain==1,'surrendered alive person must be restrained')
-check(ctx.smart_restrain[1].id~=ctx.smart_people[1].id,'separate task identities')
+check(#ctx.smart_people==2,'dead AND surrendered-but-unreported people are report candidates')
+check(#ctx.smart_restrain==0,'no restraint candidate before report confirmed')
 check(#ctx.smart_aftermath_anchors==1,'deceased suspect anchors safe pocket')
 check(#ctx.smart_active_suspects==1,'distant armed suspect remains an observed threat')
 local origin=pos(0,0)
 local chosen,pending=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,12,'guard_task')
-check(chosen==ctx.smart_restrain[1],'restrain first, before reports and physical evidence')
+check(chosen and chosen.kind=='report' and chosen.id==body.id,'report first, before cuffs and evidence')
 check(pending==4,'entire local backlog recognized')
 check(SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,pending,20,'guard_task'),'pending keeps local cleanup priority')
 check(not SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,pending,80,'guard_task'),'bounded wait prevents deadlock')
@@ -90,45 +89,45 @@ local unsafe,nunsafe=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,25,'guard_tas
 check(unsafe==nil and nunsafe==0,'nearby active suspect vetoes cleanup preference')
 live.pos=pos(2300,0)
 scan_world(ctx,38)
-scan_world(ctx,38)
-ctx.smart_attempts[ctx.smart_restrain[1].id]={n=1,t=38}
+for _,report in ipairs(ctx.smart_people) do ctx.smart_attempts[report.id]={n=1,t=38} end
 local blocked,still_pending=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,39,'guard_task')
-check(blocked==nil and still_pending==4,'cooling restraint blocks any premature evidence work')
+check(blocked==nil and still_pending==4,'all reports cooling blocks premature cuffs/evidence')
 ctx.smart_attempts={}
 scan_world(ctx,51)
-local chosen2,pending2=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,51,'guard_task')
-check(chosen2 and chosen2.kind=='restrain','both weapons still pending but cuff has priority')
-check(pending2==4,'entire backlog stays queued')
-local restrain_id=chosen2.id
-compliant.bIsArrested=true
-scan_world(ctx,64)
-local chosen3=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,64,'guard_task')
-check(chosen3 and chosen3.kind=='report' and chosen3.id==body.id,'report dead subject before weapons')
-check(restrain_id~=compliant.id,'restrain task id distinct from report')
+local report_dead,pending2=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,51,'guard_task')
+check(report_dead and report_dead.id==body.id and report_dead.kind=='report','reselect dead report')
+check(pending2==4,'all objects remain pending')
 body.bIsReported=true
-scan_world(ctx,77)
-local chosen4=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,77,'guard_task')
-check(chosen4 and chosen4.id==compliant.id,'restrained living subject still needs report')
+scan_world(ctx,64)
+local report_living=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,64,'guard_task')
+check(report_living and report_living.id==compliant.id and report_living.kind=='report',
+    'surrendered person must be reported BEFORE cuffing')
+check(#ctx.smart_restrain==0,'cannot enqueue cuff while compliant is unreported')
 compliant.bIsReported=true
+scan_world(ctx,77)
+local cuff_task=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,77,'guard_task')
+check(cuff_task and cuff_task.kind=='restrain' and cuff_task.id==compliant.id..':restrain',
+    'only after verified report can the cuff task appear')
+check(#ctx.smart_people==0,'previously reported people no longer need reporting')
+compliant.bIsArrested=true
 scan_world(ctx,90)
-local chosen5=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,90,'guard_task')
-check(chosen5 and chosen5.id==e1.id,'first collectible weapon after all known person tasks')
+local collect1=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,90,'guard_task')
+check(collect1 and collect1.id==e1.id,'first weapon after report and cuffs')
 e1.bIsCollected=true
 scan_world(ctx,103)
-local chosen6=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,103,'guard_task')
-check(chosen6 and chosen6.id==e2.id,'second evidence remains required regardless of shooter')
+local collect2=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,103,'guard_task')
+check(collect2 and collect2.id==e2.id,'second evidence required regardless of killer')
 e2.bIsCollected=true
 scan_world(ctx,116)
-local cleared,remaining=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,116,'guard_task')
-check(cleared==nil and remaining==0,'no pending after verified cuff, report and all evidence')
--- Test unknown killer; state-only logic must be invariant to attribution.
+local done,remaining=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,116,'guard_task')
+check(done==nil and remaining==0,'nothing pending after reports, cuffs, physical evidence')
 body.bIsReported=false;body.killer='player';scan_world(ctx,129)
-local chosen7=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,129,'guard_task')
-check(chosen7 and chosen7.id==body.id,'killer identity has zero influence on reports')
+local new_report=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,129,'guard_task')
+check(new_report and new_report.id==body.id,'killer identity irrelevant to reporting')
 ctx.smart_attempts[body.id]={n=1,t=129}
-local unavailable,count=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,130,'guard_task')
-check(unavailable==nil and count==1,'report cooldown does not promote evidence')
-check(not SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,count,130,'smart_task'),'separate BLUE lease unaffected')
+local deferred,count=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,130,'guard_task')
+check(deferred==nil and count==1,'report cooldown must not promote evidence')
+check(not SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,count,130,'smart_task'),'BLUE lease stays independent')
 print('v1.5.18 live Lua aftermath checks passed',checks)
 '''
         # keep the production snippet, don't use a copied implementation
@@ -136,12 +135,13 @@ print('v1.5.18 live Lua aftermath checks passed',checks)
         harness=harness.replace('-- REPLACE --',evidence_done+'\n'+scanner+'\n'+attempts+'\n'+picker)
         lua54_run(harness,execute=True)
 
-    def test_cuff_before_report_but_never_cuff_confirmed_corpses(self):
+    def test_report_before_cuff_and_never_cuff_confirmed_corpses(self):
         s=extract(self.src,'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
-        self.assertIn("if arrested~=true and dead~=true",s)
-        self.assertIn("(surrendered==true or incapacitated==true)",s)
+        self.assertIn('if reported~=true and safe_person then',s)
+        self.assertIn('elseif reported==true and arrested~=true and dead~=true',s)
+        self.assertIn('(surrendered==true or incapacitated==true)',s)
         self.assertIn("'restrain'",s)
-        self.assertIn('if reported~=true and (dead==true or incapacitated==true or arrested==true)',s)
+        self.assertIn('local safe_person=(dead==true or incapacitated==true',s)
 
     def test_actor_evidence_independent_of_killer_and_global_score(self):
         s=extract(self.src,'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
@@ -159,13 +159,13 @@ print('v1.5.18 live Lua aftermath checks passed',checks)
         self.assertNotIn('SetScore(',s)
         self.assertIn('ctx.smart_active_suspects',s)
         self.assertIn('aftermath_hold_max_s',s)
-        self.assertIn("for _,list in ipairs({ctx.smart_restrain or {},ctx.smart_people or {},ctx.smart_evidence or {}})",s)
+        self.assertIn("for _,list in ipairs({ctx.smart_people or {},ctx.smart_restrain or {},ctx.smart_evidence or {}})",s)
         self.assertIn('if group_pending>0 and not high_priority_seen then',s)
 
     def test_native_processing_and_separate_actor_confirmation(self):
         self.assertIn('GiveSearchAndSecureCommand(team,item.pos,false)',self.src)
         self.assertIn("task.kind=='restrain' and known_flag",self.src)
-        self.assertIn("ctx.smart_world_t=nil -- refresh to discover the newly reportable person",self.src)
+        self.assertIn("ctx.smart_world_t=nil -- refresh any remaining local aftermath tasks",self.src)
         self.assertIn("if fully_done and not task.aftermath then",self.src)
         self.assertIn("or #(ctx.smart_restrain or {})>0",self.src)
 
