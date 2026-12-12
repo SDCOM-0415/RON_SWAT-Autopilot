@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.3-independent-red-sweep"
+local MOD_VERSION = "1.5.4-global-sweep-navigation"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -62,10 +62,14 @@ local STALL_S = 12                  -- auto planner runs after this much genuine
 local SMART_SCAN_S = 6              -- avoid scanning the world on every tick
 local SMART_TASK_S = 26             -- time to let the SWAT perform a task before re-planning
 local SMART_ACTIVITY_GRACE_S = 5     -- do not override an arrest, evidence or breach activity
-local SMART_RANGE = 3000           -- local preference, RED can extend its sweep after local doors finish
+local SMART_RANGE = 3000           -- local-range threshold is used ONLY for logging, never for filtering
+local SWEEP_CFG={
+    door_cache_s=15, retry_backoff_s=180, travel_speed=260,
+    travel_max_s=270, nav_stall_s=55, nav_progress_eps=120
+}
 local SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick
 local SMART_FLOOR_HEIGHT = 230      -- don't mark a different floor as cleared
-local SMART_MAX_ATTEMPTS = 2       -- per door/evidence, prevents repeat loops
+local SMART_MAX_ATTEMPTS = 2       -- after this many attempts, use a longer cooldown, not a permanent ban
 local SMART_DEBUG = true           -- readable [SMART] entries in UE4SS.log
 local SMART_TARGET_SCAN_S = 12     -- cache expensive object discovery
 -- GameMechanics compatibility: the AI-retaliation controller can inspect/modify team hostility.
@@ -85,7 +89,6 @@ local session = 0                   -- incremented at every mission start (cance
 local MODE_DEFAULT, MODE_TEAM_AUTO, MODE_FULL_AUTO, MODE_OFF = 1, 2, 3, 4
 local mode = MODE_DEFAULT
 local enabled = true                -- derived: mode ~= MODE_OFF
-local SMART_FULL_RANGE = 50000      -- wide best-effort map scan; navigation still belongs to RoN
 local last_toggle = 0               -- debounce of the toggle key
 
 math.randomseed(os.time())
@@ -1185,43 +1188,63 @@ end
 local function attempts_ok(ctx,id,t)
     local a=ctx.smart_attempts[id]
     if ctx.smart_resolved and ctx.smart_resolved[id] then return false end
-    return not a or (a.n<SMART_MAX_ATTEMPTS and t-a.t>=SMART_TASK_S)
+    if not a then return true end
+    -- Failed attempts never remove a room from the map permanently. Back off
+    -- stubborn/unreachable doors so one bad path cannot starve the whole sweep.
+    local cooldown=(a.n>=SMART_MAX_ATTEMPTS) and SWEEP_CFG.retry_backoff_s or SMART_TASK_S
+    return t-a.t>=cooldown
 end
 
-local function closest_target(ctx, origin, list, t, radius, avoid_slot)
+local function closest_target(ctx, origin, list, t, avoid_slot)
     local nearest, d0
     for _,item in ipairs(list or {}) do
-        local d=dist(origin,item.pos)
-        local claimed=(avoid_slot and ctx[avoid_slot] and ctx[avoid_slot].id==item.id)
-        if not claimed and d<=(radius or SMART_RANGE) and attempts_ok(ctx,item.id,t) then
-            if not d0 or d<d0 then nearest,d0=item,d end
+        if item.pos then
+            local d=dist(origin,item.pos)
+            local claimed=(avoid_slot and ctx[avoid_slot] and ctx[avoid_slot].id==item.id)
+            if not claimed and attempts_ok(ctx,item.id,t) then
+                if not d0 or d<d0 then nearest,d0=item,d end
+            end
         end
     end
     return nearest
 end
 
-local function closest_room(ctx, origin, t, radius, avoid_slot)
+local function closest_room(ctx, origin, t, avoid_slot)
+    -- Enumerate ALL loaded Door actors, cache per mission to bound UE scans.
+    if not ctx.smart_doors or t-(ctx.smart_doors_t or -1e9)>=SWEEP_CFG.door_cache_s then
+        ctx.smart_doors=find_objects({"Door"},math.huge)
+        ctx.smart_doors_t=t
+        if not ctx.smart_doors_logged then
+            ctx.smart_doors_logged=true
+            smartlog("[GLOBAL] loaded Door candidates="..tostring(#ctx.smart_doors).." (no distance or floor gate)")
+        end
+    end
     local best,best_d
-    for _,item in ipairs(find_objects({"Door"},350)) do
+    for _,item in ipairs(ctx.smart_doors) do
         local door=item.obj
-        local ok,a,b=pcall(function() return door.FrontThreat,door.BackThreat end)
-        local pa=ok and valid(a) and loc(a) or nil
-        local pb=ok and valid(b) and loc(b) or nil
-        if pa and pb then
-            local near=dist(origin,pa)<=dist(origin,pb) and pa or pb
-            local far=near==pa and pb or pa
-            local d=dist(origin,near)
-            local claimed=(avoid_slot and ctx[avoid_slot] and ctx[avoid_slot].id==item.id)
-            if not claimed and d<(radius or SMART_RANGE) and math.abs(origin.Z-near.Z)<=SMART_FLOOR_HEIGHT
-                and not glow_marked(ctx,far) and not ctx.smart_visited[item.id]
-                and attempts_ok(ctx,item.id,t) then
-                local non_main=false
-                pcall(function() non_main=door:IsNonMainSubdoor()==true end)
-                if not non_main then
-                    local score=d
-                    if not best_d or score<best_d then
-                        best={kind="door",obj=door,id=item.id,pos=near,far=far,label=item.short}
-                        best_d=score
+        if valid(door) then
+            local ok,a,b=pcall(function() return door.FrontThreat,door.BackThreat end)
+            local pa=ok and valid(a) and loc(a) or nil
+            local pb=ok and valid(b) and loc(b) or nil
+            if pa and pb then
+                local near=dist(origin,pa)<=dist(origin,pb) and pa or pb
+                local far=near==pa and pb or pa
+                local d=dist(origin,near)
+                local claimed=(avoid_slot and ctx[avoid_slot] and ctx[avoid_slot].id==item.id)
+                -- Height difference changes priority, never eligibility. A
+                -- second-floor objective must remain available when ground
+                -- floor work is done.
+                if not claimed and not glow_marked(ctx,far)
+                    and not ctx.smart_visited[item.id] and attempts_ok(ctx,item.id,t) then
+                    local non_main=false
+                    pcall(function() non_main=door:IsNonMainSubdoor()==true end)
+                    if not non_main then
+                        local floor_delta=math.abs(origin.Z-near.Z)
+                        local score=d + (floor_delta>SMART_FLOOR_HEIGHT and floor_delta*1.5 or 0)
+                        if not best_d or score<best_d then
+                            best={kind="door",obj=door,id=item.id,pos=near,far=far,label=item.short}
+                            best_d=score
+                        end
                     end
                 end
             end
@@ -1277,8 +1300,20 @@ local function issue_task(ctx,item,t,score,team,slot_name)
         smartlog("command ERROR: "..item.kind.." "..tostring(err))
         return false
     end
+    local owner_role=slot_name=="guard_task" and "blue" or "red"
+    local origin=command_origin(ctx,owner_role)
+    local initial_dist=(origin and item.pos) and dist(origin,item.pos) or 0
+    -- The previous fixed 26 s limit abandoned faraway doors during travel.
+    -- This timeout limits how long one issued order blocks replanning; it is
+    -- not a radius filter. Movement watchdog lets us escape truly stuck tasks.
+    local timeout=math.min(SWEEP_CFG.travel_max_s,SMART_TASK_S+initial_dist/SWEEP_CFG.travel_speed)
     ctx[slot_name]={kind=item.kind,id=item.id,obj=item.obj,t=t,pos=item.pos,far=item.far,
-                    ec=score.ec,rc=score.rc, label=item.label}
+                    ec=score.ec,rc=score.rc, label=item.label,timeout=timeout,
+                    last_motion_pos=origin,last_motion_t=t,initial_dist=initial_dist}
+    if initial_dist>SMART_RANGE then
+        smartlog(string.format("[GLOBAL] %s task distance=%.0f UE units; timeout=%.0f s; no range cap",
+            owner_role,initial_dist,timeout))
+    end
     ctx.smart_no_target_logged=nil
     smartlog(string.format("dispatched %s via %s -> %s (reports %s/%s; evidence %s/%s); not confirmed complete",
         (slot_name=="guard_task" and "BLUE " or "RED ")..item.kind,used,item.label or item.id,tostring(score.rc),tostring(score.rt),
@@ -1340,8 +1375,31 @@ local function current_task_result(ctx,t,score,slot_name)
             end
         end
     end
-    if t-task.t<SMART_TASK_S then return true end
-    smartlog("task timeout; not assuming success: "..task.kind.." "..tostring(task.label))
+    -- Monitor the assigned team's motion rather than forcing a 26 s timeout
+    -- during long map traversals. Detours via stairs may temporarily move
+    -- away from the target, so any actual movement counts as progress.
+    if task.timeout and task.timeout>SMART_TASK_S and t-task.t>=SMART_TASK_S then
+        local owner_role=slot_name=="guard_task" and "blue" or "red"
+        local origin=command_origin(ctx,owner_role)
+        if origin and task.last_motion_pos then
+            if dist(origin,task.last_motion_pos)>=SWEEP_CFG.nav_progress_eps then
+                task.last_motion_pos=origin
+                task.last_motion_t=t
+            elseif task.pos and dist(origin,task.pos)>SMART_ARRIVAL_RANGE
+                and t-(task.last_motion_t or task.t)>=SWEEP_CFG.nav_stall_s then
+                local a=ctx.smart_attempts and ctx.smart_attempts[task.id]
+                if a then a.t=t end
+                smartlog("[GLOBAL] no team motion for "..tostring(SWEEP_CFG.nav_stall_s)..
+                    " s; deferring unreachable target (not cleared): "..tostring(task.label))
+                ctx[slot_name]=nil
+                return false
+            end
+        end
+    end
+    if t-task.t<(task.timeout or SMART_TASK_S) then return true end
+    local a=ctx.smart_attempts and ctx.smart_attempts[task.id]
+    if a then a.t=t end -- retry cooldown begins after the timed-out order
+    smartlog("task timeout; not assuming success, will retry after cooldown: "..task.kind.." "..tostring(task.label))
     ctx[slot_name]=nil
     return false
 end
@@ -1376,10 +1434,9 @@ smart_dispatch=function(ctx,t,idle)
     if split_roles() then
         -- RED's primary goal is clearing; in full-auto it also handles
         -- unresolved people/evidence, especially after reachable doors finish.
-        -- Keep clearing even when all remaining doors are beyond 3000 units.
-        -- The nearest valid distant door is chosen only after nearby ones.
-        local radius=SMART_FULL_RANGE
-        target=closest_room(ctx,origin,t,radius,"guard_task")
+        -- All loaded rooms are eligible, regardless of map distance/floor.
+        -- Selection prefers short routes but never imposes a radius cutoff.
+        target=closest_room(ctx,origin,t,"guard_task")
         if mode==MODE_DEFAULT and target and dist(origin,target.pos)>SMART_RANGE then
             if t-(ctx.red_extended_log_t or -1e9)>=25 then
                 ctx.red_extended_log_t=t
@@ -1388,8 +1445,8 @@ smart_dispatch=function(ctx,t,idle)
             end
         end
         if mode==MODE_TEAM_AUTO or mode==MODE_FULL_AUTO then
-            if not target then target=closest_target(ctx,origin,ctx.smart_people,t,radius,"guard_task") end
-            if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,radius,"guard_task") end
+            if not target then target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task") end
+            if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task") end
         end
         if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
             target=probe_nearby(ctx,origin,t)
@@ -1397,10 +1454,9 @@ smart_dispatch=function(ctx,t,idle)
     else
         -- RED/BLUE team enum unavailable: dispatch through GOLD only once.
         -- No guessed team IDs and no second simultaneous BLUE command.
-        local radius=(mode~=MODE_DEFAULT) and SMART_FULL_RANGE or SMART_RANGE
-        target=closest_target(ctx,origin,ctx.smart_people,t,radius)
-        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,radius) end
-        if not target then target=closest_room(ctx,origin,t,radius) end
+        target=closest_target(ctx,origin,ctx.smart_people,t)
+        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
+        if not target then target=closest_room(ctx,origin,t) end
         if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
             target=probe_nearby(ctx,origin,t)
         end
@@ -1408,7 +1464,7 @@ smart_dispatch=function(ctx,t,idle)
     if target then return issue_task(ctx,target,t,score,team_sweep(),"smart_task") end
     if not ctx.smart_no_target_logged or t-ctx.smart_no_target_logged>SMART_LOG_EVERY_S then
         ctx.smart_no_target_logged=t
-        smartlog("[RED] no eligible doors even at extended range; visited/glow-marked/attempt-limited targets excluded (BLUE escort not blocking planner)")
+        smartlog("[RED] no currently eligible loaded doors on any floor; visited/glow-marked/cooldown/unsupported doors excluded (BLUE escort independent)")
     end
     return false
 end
@@ -1429,10 +1485,9 @@ local function blue_auto_dispatch(ctx,t)
     if t-((ctx.team_activity_t or {}).blue or -1e9)<SMART_ACTIVITY_GRACE_S then return false end
     local origin=command_origin(ctx,"blue")
     if not origin then return false end
-    local radius=(mode~=MODE_DEFAULT) and SMART_FULL_RANGE or SMART_RANGE
-    local target=closest_target(ctx,origin,ctx.smart_people,t,radius,"smart_task")
-    if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,radius,"smart_task") end
-    if not target then target=closest_room(ctx,origin,t,radius,"smart_task") end
+    local target=closest_target(ctx,origin,ctx.smart_people,t,"smart_task")
+    if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t,"smart_task") end
+    if not target then target=closest_room(ctx,origin,t,"smart_task") end
     if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
         target=probe_nearby(ctx,origin,t)
         if target and ctx.smart_task and ctx.smart_task.id==target.id then target=nil end
@@ -1743,6 +1798,7 @@ local function toggle()
         ctx.red_extended_log_t=nil
         ctx.team_activity_t={}
         ctx.smart_world_t=nil
+        ctx.smart_doors_t=nil
         ctx.guard_last_task=nil
         ctx.guard_last_order=nil
         if mode==MODE_OFF then
