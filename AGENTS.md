@@ -8,7 +8,7 @@
 - 本仓库 `SDCOM-0415/RON_SWAT-Autopilot` 是基于该原始 Mod 的**后续修改、调试与历史归档仓库**，不得把全部原始代码归功于本仓库，也不得删除原作者署名。
 - 原始作品的 Nexus 页面与本仓库不等同。未核实明确授权前，不自行附加 MIT、GPL 等许可证，不声称原作者授权无限制再分发；任何公开 Release、历史二进制、第三方资产再分发，先核实原作授权及平台规则。
 - 不包含 Ready or Not 游戏原始 `.pak`、游戏 SDK 全量 dump、`.usmap`、第三方插件二进制、个人 Crash Dump 或未脱敏日志。
-- 本项目是非官方的 Ready or Not UE4SS Lua 自动队友调度实验；当前主线 v1.5.16。用户日志环境使用 UE4SS 4.0.0（Git SHA `30afe5ff`）和游戏 UE 5.3.2；其他环境不能视作已验证。
+- 本项目是非官方的 Ready or Not UE4SS Lua 自动队友调度实验；当前主线 v1.5.17。用户日志环境使用 UE4SS 4.0.0（Git SHA `30afe5ff`）和游戏 UE 5.3.2；其他环境不能视作已验证。
 - 文档、安装说明、诊断描述及变更日志优先使用**简体中文**；Lua 标识符沿用已有风格。
 
 ## 代码与历史结构
@@ -25,6 +25,8 @@
 | `tests/test_game_mechanics_compat.py` | 兼容性静态测试 |
 | `docs/AI_ROUTING_1516.md` | 可证实门穿越的路线记忆、命令反馈、恢复分类与安全限制 |
 | `tests/test_ai_behaviour_1516.py`、`tests/ai_1516_scenarios.lua.tpl` | 提取主线函数的 Lua 5.4 场景模拟与静态守护检查 |
+| `docs/AI_OBJECTIVE_COORDINATION_1517.md` | 蓝队有限善后任务分流、任务完成读数、拥挤分类与回归约束 |
+| `tests/test_ai_behaviour_1517.py` | 新增 28 项动态场景检查与高风险实现静态守护 |
 
 历史提交是从当时保存的版本包按顺序**重新导入**，本次 Git commit 的日期不是原版源码的最初开发日期。禁止伪造旧提交时间或将重新构建版本说成原作者原版发行包。**不要建立 `history/v*/main.lua`、`old/`、`versions/` 等冗余历史源码目录；版本迭代应直接修改 `Scripts/main.lua` 并提交一次独立 Git commit。** 旧版可通过 `git show <commit-sha>:Scripts/main.lua` 恢复或查阅。
 
@@ -73,6 +75,13 @@
 - 任何寻路、堆叠或战术宽限必须有硬上限。移动重试只允许一次，且不能在二次重试上叠加新的 18 秒 in-flight 宽限。
 - 交战/掩护/逮捕的超时不计入已开门“真实穿越失败”次数；只有可观察到的穿越停滞才可触发两次失败隔离。未知状态统一标记 `UNKNOWN`，不能断言 NavMesh 不可达。
 - 每次涉及选门/任务反馈/失败分类的改动，运行 `python -m unittest discover -s tests -p 'test_*.py'`，并确保 Lua 5.4 动态场景没有被跳过；保持 Game Mechanics 兼容测试通过。
+
+## v1.5.17 目标完成与蓝队分流要求
+
+- 必须阅读 [任务完成与协同说明](docs/AI_OBJECTIVE_COORDINATION_1517.md)。仅 `GetObjectiveCompletionStatus` 返回有效的非零总目标、全部完成、零失败，且稳定观察至少 8 秒且不存在已知安全善后对象时，才允许停止**新的**红队房门派单。不能凭 report/evidence 计数已满、全局分数为零、单次接口调用成功就认定完成任务。
+- 默认模式把队长附近安全可报告/可收集 Actor 优先留给蓝队时，必须有 15 秒内可退出的期限；蓝队受队长人工指令控制、保护队长、当前任务未完成、队伍身份缺失等情况下不得强制分流。
+- 两人近距离静止只可标记为 `CROWDING_POSSIBLE`，不能推断实际碰撞或 NavMesh 不可达；不能制造未经验证的侧移目标，不能增加未经核对的原生导航函数和碰撞 PAK。
+- 修改前后运行 Lua 5.4 全文件加载、162+28 项动态状态机检查、Game Mechanics 兼容测试；不复制 SWAT Unleashed、RoN Black 或 MissionObjectiveCounter 的源码、资源或游戏资产。
 
 ## UE4SS Hook、UObject 与崩溃风险
 

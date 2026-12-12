@@ -32,6 +32,23 @@
 | **[v1.5.14](#v1514)** | 优化战术指令保护与远距离寻路恢复。 |
 | **[v1.5.15](#v1515)** | 优化 Game Mechanics 共存下的实体目标选择与计分兼容性。 |
 | **[v1.5.16](#v1516)** | 引入实证穿门路线记忆、原生命令反馈与分级恢复。 |
+| **[v1.5.17](#v1517)** | 优化蓝队善后分流、双人拥挤恢复与任务完成判断。 |
+
+## v1.5.17
+
+**AI 队友协同、疑似双人卡位与全目标完成后的新门任务终止**
+
+对照 [SWAT Unleashed](https://www.nexusmods.com/readyornot/mods/8753)、[RoN Black Plus](https://www.nexusmods.com/readyornot/mods/9651) 和 [MissionObjectiveCounter](https://github.com/Nokama0/ReadyOrNot-MissionObjectiveCounter) 的公开资料及后者的 Lua 只读接口，选择可在现有 UE4SS Lua 调度层安全落地的三个方向，未复制第三方游戏资产。
+
+- **限时善后分流**：在 F8 默认分工模式①，红队选择已确认安全的报告/证物目标时，若目标位于队长 780 UE、同层、蓝队有成员在队长 700 UE 范围内且没有人工命令/保护或其他任务阻塞，则优先给蓝队最长 15 秒的接手机会。超时后红队仍可选取该目标，不会无限等待蓝队；其他模式不改变任务所有权。
+- **疑似双人卡位恢复**：两名实际队员彼此距离不大于 130 UE、均在目标 950 UE 就位范围以外且超过 6 秒不动，并且没有交战等战术占用时，标记 `[NAV][CROWDING_POSSIBLE]`，保留当前 in-flight 命令宽限，之后释放失败目标并以不超过 26 秒的短隔离重新规划。仅凭距离不能证明物理碰撞，**不进行没有 NavMesh 验证的侧向移动**。
+- **读取游戏自身完成度**：增加对 `ScoringManager:GetObjectiveCompletionStatus` 的只读三出参查询，返回 `ObjectivesComplete`、`ObjectivesFailed`、`TotalObjectives`。要求有效非零总目标、全部完成、零失败、无已知待报告/证物 Actor，且两次正确观测至少相隔 8 秒，才停止红队继续发布新的房门任务；不会改写任务计分、标记任何房间已清理，也不会强制中断原生 AI 活动。
+- **容错优先**：原生计分接口缺失、返回形状不可解析、零总目标以及只有 `report/evidence` 计数达标，均**不能**触发停止。保留 v1.5.15 对 Changes in Game Mechanics 的评分与安全 Actor 兼容。
+- **暂缓高风险整合**：没有证据支持当前游戏构建的 UE4SS NavigationSystemV1 反射签名，因此未添加 `ProjectPointToNavigation` / `FindPathToLocationSynchronously`；也不添加任何更改 SWAT 碰撞 `.pak`、伤害 Hook 或第三方自动逮捕逻辑。
+
+**检查结果**：Lua 5.4 完整脚本语法加载通过；原有 **162 项**动态场景断言和新增 **28 项**动态断言通过；合计 **17 个 Python 单元测试**通过（含 5 项 Game Mechanics 回归）；Vortex ZIP 内容及 CRC 校验通过。**v1.5.17 尚需游戏内实机回归**。
+
+技术说明：[AI 善后分流、卡位与任务完成状态](docs/AI_OBJECTIVE_COORDINATION_1517.md)。
 
 ## v1.5.16
 

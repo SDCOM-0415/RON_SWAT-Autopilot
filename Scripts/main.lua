@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.16 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.17 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.16-observed-frontier-command-feedback"
+local MOD_VERSION = "1.5.17-objective-aware-squad-coordination"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -99,7 +99,10 @@ SWAT_AUTOPILOT_SWEEP_CFG={
     -- An exhausted open doorway may be reconsidered ONCE only after the team
     -- has substantially relocated and the original quarantine has elapsed.
     open_door_rearm_s=160, open_door_rearm_dist=1800,
-    open_door_priority_penalty=520
+    open_door_priority_penalty=520,
+    -- Dispatch policies: fail-closed objective completion and bounded BLUE handoff.
+    mission_finish_confirm_s=8, blue_handoff_s=15,
+    crowding_near_s=6, crowding_member_gap=130, crowding_retry_s=26
 }
 SWAT_AUTOPILOT_SAFE_HOOK_PROFILE=true -- reduce native hook surface during crash isolation
 local SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick
@@ -1303,6 +1306,42 @@ local function get_score_count(mgr, fname, keys)
     return out[keys[1]],out[keys[2]]
 end
 
+-- MissionObjectiveCounter documents the reflected three-out-argument signature.
+-- Unknown or malformed objective values MUST remain nil, never be treated as 0.
+SWAT_AUTOPILOT_1517_OBJECTIVES={}
+function SWAT_AUTOPILOT_1517_OBJECTIVES.snapshot(mgr)
+    if not valid(mgr) then return nil,nil,nil end
+    local a,b,c={},{},{}
+    local ok=pcall(function() mgr:GetObjectiveCompletionStatus(a,b,c) end)
+    if not ok then return nil,nil,nil end
+    local complete,failed,total=tonumber(a.ObjectivesComplete),
+        tonumber(b.ObjectivesFailed),tonumber(c.TotalObjectives)
+    if not (complete and failed and total and total>0 and complete>=0
+        and failed>=0 and complete<=total and failed<=total) then
+        return nil,nil,nil
+    end
+    return complete,failed,total
+end
+
+-- Only game-reported full mission objective completion can halt new RED door
+-- scheduling, never 'all reports/evidence collected' by itself. Require two
+-- stable reads and no known safe actor work. No mission-score writes occur.
+function SWAT_AUTOPILOT_1517_OBJECTIVES.confirmed(ctx,score,t)
+    local complete=score and score.oc
+    local failed=score and score.of
+    local total=score and score.ot
+    if not (total and total>0 and complete==total and failed==0)
+        or #(ctx.smart_people or {})>0 or #(ctx.smart_evidence or {})>0 then
+        ctx.mission_completion_since=nil
+        return false
+    end
+    if not ctx.mission_completion_since then
+        ctx.mission_completion_since=t
+        return false
+    end
+    return t-ctx.mission_completion_since>=SWAT_AUTOPILOT_SWEEP_CFG.mission_finish_confirm_s
+end
+
 local function score_snapshot(ctx)
     if not valid(ctx.scoring) then
         local ok,sm=pcall(FindFirstOf,"ScoringManager")
@@ -1310,8 +1349,9 @@ local function score_snapshot(ctx)
     end
     local ec, et = get_score_count(ctx.scoring,"GetEvidenceCount",{"EvidenceCollected","TotalEvidence"})
     local rc, rt = get_score_count(ctx.scoring,"GetReportCount",{"ReportedCount","TotalReports"})
+    local oc, of, ot=SWAT_AUTOPILOT_1517_OBJECTIVES.snapshot(ctx.scoring)
     return {
-        ec=ec, et=et, rc=rc, rt=rt,
+        ec=ec, et=et, rc=rc, rt=rt, oc=oc, of=of, ot=ot,
         ep=(ec~=nil and et~=nil) and math.max(0,et-ec) or nil,
         rp=(rc~=nil and rt~=nil) and math.max(0,rt-rc) or nil,
     }
@@ -1445,6 +1485,8 @@ function SWAT_AUTOPILOT_1516_FAILURE.classify(reason)
     elseif r:find('became invalid',1,true) or r:find('non-commandable',1,true)
         or r:find('membership lost',1,true) or r:find('state unreadable',1,true) then
         return 'INVALID_STATE'
+    elseif r:find('suspected team crowding',1,true) then
+        return 'CROWDING_POSSIBLE'
     elseif r:find('native breach rejected',1,true) then
         return 'NATIVE_REJECTED'
     elseif r:find('traverse + secure both stalled',1,true)
@@ -1472,6 +1514,7 @@ function SWAT_AUTOPILOT_1510_RECOVERY.defer_door(ctx,task,t,reason)
     local backoff=math.min(cfg.door_failure_max_s,cfg.door_failure_base_s*2^math.min(n-1,4))
     if category=='TACTICAL_BUSY' then backoff=math.min(backoff,30) end
     if category=='INVALID_STATE' then backoff=math.min(backoff,45) end
+    if category=='CROWDING_POSSIBLE' then backoff=math.min(backoff,cfg.crowding_retry_s) end
     local opened=valid(task.obj) and door_open(task.obj) or false
     -- Only observed traversal stalls count against the two-failure route cap.
     -- Combat/cover occupying the same doorway is NOT a failed traversal.
@@ -1498,18 +1541,67 @@ function SWAT_AUTOPILOT_1510_RECOVERY.door_succeeded(ctx,task)
     if ctx.smart_door_failures then ctx.smart_door_failures[task.id]=nil end
 end
 
-local function closest_target(ctx, origin, list, t, avoid_slot)
+local function closest_target(ctx, origin, list, t, avoid_slot, skip)
     local nearest, d0
     for _,item in ipairs(list or {}) do
         if item.pos then
             local d=dist(origin,item.pos)
             local claimed=(avoid_slot and ctx[avoid_slot] and ctx[avoid_slot].id==item.id)
-            if not claimed and attempts_ok(ctx,item.id,t) then
+            if not claimed and attempts_ok(ctx,item.id,t) and not (skip and skip(item)) then
                 if not d0 or d<d0 then nearest,d0=item,d end
             end
         end
     end
     return nearest
+end
+
+-- v1.5.17: don't take a near-captain, safely reportable actor away from BLUE
+-- during default RED sweep. This is a bounded preference, not a reservation:
+-- RED may retry after 15 s if BLUE never issues/finishes a safe task.
+SWAT_AUTOPILOT_1517_COORDINATION={}
+function SWAT_AUTOPILOT_1517_COORDINATION.defer_to_blue(ctx,item,t)
+    if not (mode==MODE_DEFAULT and split_roles() and item and item.pos and valid(ctx.pc)
+        and valid(ctx.pc.Pawn) and not role_blocked(ctx,'blue') and not ctx.blue_manual
+        and not ctx.guard_task and not ctx.blue_protect_until) then return false end
+    local captain=loc(ctx.pc.Pawn)
+    if not captain or dist(captain,item.pos)>GUARD_TASK_RADIUS
+        or math.abs(captain.Z-item.pos.Z)>SMART_FLOOR_HEIGHT then return false end
+    local blue=SWAT_AUTOPILOT_153_ROLES.team_members(ctx,'blue')
+    if #blue==0 then return false end
+    local member_near=false
+    for _,sw in ipairs(blue) do
+        local p=loc(sw.pawn)
+        if p and dist(p,captain)<=GUARD_REJOIN_RADIUS then member_near=true end
+    end
+    if not member_near then return false end
+    ctx.blue_handoff=ctx.blue_handoff or {}
+    local since=ctx.blue_handoff[item.id]
+    if not since then
+        ctx.blue_handoff[item.id]=t
+        return true
+    end
+    return t-since<SWAT_AUTOPILOT_SWEEP_CFG.blue_handoff_s
+end
+
+-- A close stationary pair is a congestion SYMPTOM, not proof of collision.
+-- Do not invent unsafe offset NavMesh points or take over individual officers.
+function SWAT_AUTOPILOT_1517_COORDINATION.crowding(ctx,role,task,t)
+    if not (task and task.pos and task.stage_member_samples) then return false end
+    if SWAT_AUTOPILOT_1512_NAV.role_tactical_busy(ctx,role) then return false end
+    local members=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,role) or (ctx.swats or {})
+    if #members~=2 then return false end
+    local positions={}
+    for i,sw in ipairs(members) do
+        local p=loc(sw.pawn)
+        local prev=task.stage_member_samples[i]
+        if not (p and prev and prev.motion_t and
+            t-prev.motion_t>=SWAT_AUTOPILOT_SWEEP_CFG.crowding_near_s
+            and dist(p,task.pos)>SWAT_AUTOPILOT_SWEEP_CFG.stage_ready_radius) then
+            return false
+        end
+        positions[#positions+1]=p
+    end
+    return dist(positions[1],positions[2])<=SWAT_AUTOPILOT_SWEEP_CFG.crowding_member_gap
 end
 
 -- SDK-backed safe door eligibility. Native breach can dereference door
@@ -2192,6 +2284,18 @@ local function current_task_result(ctx,t,score,slot_name)
         end
         local tactical_grace=tactical_active and
             t-(task.tactical_active_since or t)<cfg.stage_tactical_stall_s
+        -- Two stopped officers in one tiny space are *possibly* crowding.
+        -- Prefer releasing the task to another frontier rather than guessing
+        -- a sideways point that could land inside a wall and crash the engine.
+        -- Respect any bounded in-flight native request before classifying.
+        if age>=cfg.stage_member_stall_s and not tactical_grace and tactical_wait==0
+            and not SWAT_AUTOPILOT_1516_COMMAND.inflight(task,t)
+            and SWAT_AUTOPILOT_1517_COORDINATION.crowding(ctx,owner_role,task,t) then
+            smartlog('[NAV][CROWDING_POSSIBLE] '..tostring(task.label)
+                ..' two stationary members nearby; route rotation, not NavMesh or collision proof')
+            return SWAT_AUTOPILOT_153_ROLES.defer_task(ctx,task,slot_name,t,
+                'suspected team crowding outside staging range')
+        end
         -- Give one real native movement retry before declaring a straggler
         -- irrecoverable. Never override combat/cover/arrest to force movement.
         if motion_idle>=cfg.stage_retry_s and not task.move_retried and tactical_wait==0
@@ -2507,6 +2611,21 @@ smart_dispatch=function(ctx,t,idle)
             #(ctx.smart_people or {}),tostring(score.rp),
             #(ctx.smart_evidence or {}),tostring(score.ep)))
     end
+    if SWAT_AUTOPILOT_1517_OBJECTIVES.confirmed(ctx,score,t) then
+        if not ctx.mission_completion_logged then
+            ctx.mission_completion_logged=true
+            smartlog(string.format('[OBJECTIVE][COMPLETE] native objectives=%d/%d failed=%d; RED stops NEW doorway dispatch (not a room-clear claim)',
+                score.oc,score.ot,score.of))
+        end
+        -- Release the Lua slot without force-interrupting the native team AI.
+        -- Never mark the assigned door as cleared or mutate objective scores.
+        if ctx.smart_task and ctx.smart_task.kind=='door' then
+            SWAT_AUTOPILOT_1516_COMMAND.finish(ctx.smart_task,'RELEASE',
+                'all native mission objectives complete')
+            ctx.smart_task=nil
+        end
+        return false
+    end
     if current_task_result(ctx,t,score) then return false end
     -- Team-specific activity grace: BLUE escort/arrest/evidence MUST NOT block
     -- RED's search planner. A currently issued RED task still has its own
@@ -2528,9 +2647,12 @@ smart_dispatch=function(ctx,t,idle)
         -- under game ROE; this mod never directly orders a lethal shot.
         -- Clearing doors is an auxiliary action for reaching/discovering more
         -- reportable persons and evidence.
-        target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task")
+        local skip_blue=function(item)
+            return SWAT_AUTOPILOT_1517_COORDINATION.defer_to_blue(ctx,item,t)
+        end
+        target=closest_target(ctx,origin,ctx.smart_people,t,"guard_task",skip_blue)
         if not target then
-            target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task")
+            target=closest_target(ctx,origin,ctx.smart_evidence,t,"guard_task",skip_blue)
         end
         -- Long-distance items are not made ineligible. They are deferred in
         -- favour of a nearer safe doorway, because a weapon behind a locked
@@ -3211,6 +3333,8 @@ local function toggle()
         ctx.guard_last_order=nil
         ctx.guard_last_anchor=nil
         ctx.blue_protect_until=nil
+        ctx.mission_completion_since=nil
+        ctx.mission_completion_logged=nil
         if mode==MODE_OFF then
             if ctx.auto_on then
                 ctx.resume_auto=true

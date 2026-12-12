@@ -34,6 +34,7 @@ def assemble_lua():
         extract(source, 'SWAT_AUTOPILOT_1516_FAILURE={}', 'SWAT_AUTOPILOT_1510_RECOVERY={}'),
         extract(source, 'SWAT_AUTOPILOT_1510_RECOVERY={}', '\nlocal function closest_target('),
         extract(source, 'SWAT_AUTOPILOT_1514_ROUTING={}', '\nlocal function closest_room('),
+        extract(source, 'SWAT_AUTOPILOT_1517_COORDINATION={}', '\n-- SDK-backed safe door eligibility.'),
         extract(source, 'SWAT_AUTOPILOT_1512_NAV={}', '\nlocal function issue_task('),
         extract(source, 'local function current_task_result(', '\nlocal function blue_auto_dispatch('),
     ]
@@ -110,7 +111,7 @@ class Behaviour1516Tests(unittest.TestCase):
         self.assertNotRegex(self.src, r'graph\.edges\[task\.id\]=.*cleared')
 
     def test_mod_version_and_no_change_to_hurryup(self):
-        self.assertIn('local MOD_VERSION = "1.5.16-observed-frontier-command-feedback"', self.src)
+        self.assertIn('local MOD_VERSION = "1.5.17-objective-aware-squad-coordination"', self.src)
         self.assertRegex(self.src, r'local HURRY_UP\s*=\s*false')
         self.assertIn('within>=math.min(2,total)', self.src)
 
