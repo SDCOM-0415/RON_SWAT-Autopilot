@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.3.1-game-mechanics-compat"
+local MOD_VERSION = "1.3.2-game-mechanics-compat-hud"
 local MOD_AUTHOR = "CostMillion (unofficial Smart Commander + GameMechanics compatibility patch)"
 
 -- ---------------------------------------------------------------- settings
@@ -116,10 +116,163 @@ local function now()
     return os.clock()   -- fallback (not pause-aware)
 end
 
--- message for the player: UE4SS console only.
--- (PrintString was removed: a native call that can crash the game, and pcall cannot catch that)
+-- ---------------------------------------------------------------- F8 HUD toast
+-- Do NOT use KismetSystemLibrary.PrintString: it caused native crashes on this
+-- game's Shipping build. Instead attach a tiny, reusable UMG widget to the
+-- already existing character HUD overlay. All UObject calls are made by the
+-- F8 handler after ExecuteInGameThread. The toast never changes game state.
+local HUD_STATUS_SECONDS = 3
+local HUD_NAME = "W_HumanCharacter_HUD_V2_C"
+local HUD_PREFIX = "SAP_F8Status_"
+local hud_toast = { border = nil, text = nil, hud = nil, root = nil, serial = 0 }
+local hud_name_counter = 0
+local hud_class_cache = {}
+local hud_pinned_names = {} -- keep generated FName strings alive for UE4SS
+local hud_warning_shown = false
+
+local function hud_class(name_part)
+    if hud_class_cache[name_part] then return hud_class_cache[name_part] end
+    local ok, obj = pcall(StaticFindObject, "/Script/UMG." .. name_part)
+    if ok and valid(obj) then hud_class_cache[name_part] = obj; return obj end
+    return nil
+end
+
+local function hud_construct(name_part, outer, identified)
+    local cls = hud_class(name_part)
+    if not cls then return nil end
+    local ok, obj
+    if identified then
+        hud_name_counter = hud_name_counter + 1
+        local n = HUD_PREFIX .. tostring(hud_name_counter)
+        hud_pinned_names[#hud_pinned_names + 1] = n
+        ok, obj = pcall(function() return StaticConstructObject(cls, outer, FName(n)) end)
+    else
+        ok, obj = pcall(function() return StaticConstructObject(cls, outer) end)
+    end
+    if ok and valid(obj) then return obj end
+    return nil
+end
+
+local function hud_find()
+    local ok, list = pcall(FindAllOf, HUD_NAME)
+    if not ok or type(list) ~= "table" then return nil, nil end
+    for _, hud in ipairs(list) do
+        if valid(hud) then
+            local okname, fullname = pcall(function() return hud:GetFullName() end)
+            if okname and not tostring(fullname):find("Default__", 1, true) then
+                local okroot, root = pcall(function() return hud.CanvasPanel_Root end)
+                if okroot and valid(root) then return hud, root end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function hud_remove_stale(root)
+    local ok, count = pcall(function() return root:GetChildrenCount() end)
+    if not ok or type(count) ~= "number" then return end
+    -- Collect first, since removing a widget changes its sibling indices.
+    local stale = {}
+    for i = 0, count - 1 do
+        local success, widget = pcall(function() return root:GetChildAt(i) end)
+        if success and valid(widget) then
+            local okname, wname = pcall(function() return widget:GetFName():ToString() end)
+            if okname and type(wname) == "string" and wname:sub(1, #HUD_PREFIX) == HUD_PREFIX then
+                stale[#stale + 1] = widget
+            end
+        end
+    end
+    for _, widget in ipairs(stale) do
+        pcall(function() root:RemoveChild(widget) end)
+    end
+end
+
+local function hud_attach()
+    local hud, root = hud_find()
+    if not hud then return false end
+    if valid(hud_toast.border) and valid(hud_toast.text)
+        and hud_toast.hud == hud and hud_toast.root == root then
+        return true
+    end
+    hud_remove_stale(root)
+    local border = hud_construct("Border", hud, true)
+    local label  = hud_construct("TextBlock", hud, false)
+    if not border or not label then return false end
+
+    -- Existing game font is preferable to a font-file dependency.
+    pcall(function()
+        local donor = hud.CommandTriggerKey_Text
+        if valid(donor) then label.Font = donor.Font end
+    end)
+    pcall(function() label:SetJustification(1) end) -- Center
+    pcall(function() label:SetRenderScale(FVector2D(1.35, 1.35)) end)
+    pcall(function() label:SetColorAndOpacity({
+        SpecifiedColor = { R = 1.0, G = 1.0, B = 1.0, A = 1.0 },
+        ColorUseRule = 0,
+    }) end)
+    pcall(function() border:SetPadding({Left=22, Top=14, Right=22, Bottom=14}) end)
+    local added = pcall(function() border:AddChild(label) end)
+    if not added then return false end
+    local ok, slot = pcall(function() return root:AddChildToOverlay(border) end)
+    if not ok or not valid(slot) then return false end
+    pcall(function() slot:SetHorizontalAlignment(2) end) -- Center
+    pcall(function() slot:SetVerticalAlignment(1) end)   -- Top
+    pcall(function() slot:SetPadding({Left=0, Top=65, Right=0, Bottom=0}) end)
+    pcall(function() border:SetVisibility(1) end) -- Collapsed until toggled
+    hud_toast.border, hud_toast.text, hud_toast.hud, hud_toast.root = border, label, hud, root
+    print("[" .. MOD_NAME .. "] [HUD] F8 toast attached to in-game HUD\n")
+    return true
+end
+
+-- Must be invoked on the game thread. A failed HUD lookup does not affect
+-- the actual F8 toggle, and no risky native PrintString fallback is attempted.
+local function hud_show_status(on)
+    hud_toast.serial = hud_toast.serial + 1
+    local serial = hud_toast.serial
+    if not hud_attach() then
+        if not hud_warning_shown then
+            hud_warning_shown = true
+            print("[" .. MOD_NAME .. "] [HUD] status toast unavailable (character HUD not ready); F8 itself still works\n")
+        end
+        return
+    end
+    local label = on and "自动行动已开启  |  AUTOPILOT ON" or "自动行动已关闭  |  AUTOPILOT OFF"
+    local bg = on and {R=0.06, G=0.32, B=0.19, A=0.92}
+                   or {R=0.45, G=0.11, B=0.11, A=0.92}
+    -- Colour is best-effort: a binding that rejects the colour struct must
+    -- never suppress the text or the state notification itself.
+    local tintOk = pcall(function() hud_toast.border:SetBrushColor(bg) end)
+    if not tintOk then
+        pcall(function()
+            hud_toast.border:SetBrushColor(FLinearColor(bg.R, bg.G, bg.B, bg.A))
+        end)
+    end
+    local statusOk = pcall(function()
+        hud_toast.text:SetText(FText(label))
+        hud_toast.border:SetVisibility(3) -- HitTestInvisible; does not steal controls
+    end)
+    if not statusOk then
+        print("[" .. MOD_NAME .. "] [HUD] could not update status toast; see UE4SS/UMG compatibility\n")
+        return
+    end
+    print("[" .. MOD_NAME .. "] [HUD] visible toggle toast: " .. (on and "ON" or "OFF") .. "\n")
+    ExecuteWithDelay(HUD_STATUS_SECONDS * 1000, function()
+        ExecuteInGameThread(function()
+            if serial ~= hud_toast.serial then return end -- a newer press owns it
+            if valid(hud_toast.border) then
+                pcall(function() hud_toast.border:SetVisibility(1) end) -- Collapsed
+            end
+        end)
+    end)
+end
+
 local function notify(text)
     print("[" .. MOD_NAME .. "] " .. text .. "\n")
+    if text:find("autopilot ON", 1, true) then
+        hud_show_status(true)
+    elseif text:find("autopilot OFF", 1, true) then
+        hud_show_status(false)
+    end
 end
 
 local function after(ms, fn)
