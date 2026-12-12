@@ -1,6 +1,6 @@
 # RON SWAT Autopilot
 
-基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.13**。
+基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.14**。
 
 > **原始项目与署名**：本项目的原始 v1.0 来自 Nexus Mods 的 [SWAT Autopilot（Mod #8900）](https://www.nexusmods.com/readyornot/mods/8900)，原始页面上传者为 **CostMillion**，原始发布于 **2026-10-06**。本 GitHub 仓库为后续修改和历史归档，**并非从零创作原始 Mod**。请保留原作者署名。
 
@@ -37,7 +37,7 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 
 ## 版本、历史与验证
 
-- `Scripts/main.lua` 是最新维护源码（v1.5.13）。
+- `Scripts/main.lua` 是最新维护源码（v1.5.14）。
 - **所有历史源码只通过 Git commit 保存**：自 v1.0 起，每次迭代都在同一个 `Scripts/main.lua` 路径提交修改；原先重复存储的 `history/` 目录已从当前分支删除。两个 v1.0 调试变体也有各自的提交。
 - 可以在 GitHub 查看 [该脚本的提交历史](https://github.com/SDCOM-0415/RON_SWAT-Autopilot/commits/main/Scripts/main.lua)，选择任意提交查看当时的源码；无需在仓库里建立版本副本。
 - [CHANGELOG.md](CHANGELOG.md) 记录各版本修复细节、实机日志与验证状态；提交按版本顺序导入，**导入的提交时间不是当年的开发日期**。
