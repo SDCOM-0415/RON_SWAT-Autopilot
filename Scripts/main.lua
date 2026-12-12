@@ -2,11 +2,13 @@
     SWAT Autopilot v1.0 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
-      1. an entry door is picked at random,
+      1. the nearest available outside entry door is selected,
       2. the squad moves to the outside of that door,
       3. a random entry scenario is played (open / move / kick / breaching shotgun / ram / C2,
          with or without a grenade),
-      4. once inside, the AI takes over for the rest of the mission.
+      4. Smart Commander schedules native SearchAndSecure and breach orders,
+         preferring unresolved report/evidence tasks and avoiding visited/glow-marked areas.
+         Successful score updates are observed, never fabricated.
 
     Press the toggle key (F8 by default) at any time to take the lead back; press it again to hand
     the squad back to the AI.
@@ -17,8 +19,8 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.1-smart-preview"
-local MOD_AUTHOR = "CostMillion"
+local MOD_VERSION = "1.2-smart-commander"
+local MOD_AUTHOR = "CostMillion (unofficial Smart Commander modification)"
 
 -- ---------------------------------------------------------------- settings
 local DEBUG = true                  -- true: print detailed logs in the UE4SS console
@@ -57,15 +59,20 @@ local FALLIN_THRESHOLD = 12         -- FallIn activities per period above which 
 local AUTO_IDLE_S = 8               -- autopilot started while walking: nobody moves / acts for this long -> back to "move to the door"
 local MOVE_EPS = 100                -- a SWAT that moved less than this over that time counts as "not moving"
 local STALL_S = 12                  -- auto planner runs after this much genuine inactivity
-local SMART_SCAN_S = 9              -- avoid scanning the world on every tick
-local SMART_TASK_S = 24             -- time to let the SWAT perform a task before re-planning
-local SMART_ACTIVITY_GRACE_S = 8     -- do not override an arrest, evidence or breach activity
-local SMART_RANGE = 3200           -- avoid ordering across the whole map (UE units)
+local SMART_SCAN_S = 6              -- avoid scanning the world on every tick
+local SMART_TASK_S = 26             -- time to let the SWAT perform a task before re-planning
+local SMART_ACTIVITY_GRACE_S = 5     -- do not override an arrest, evidence or breach activity
+local SMART_RANGE = 3000           -- avoid ordering across the whole map (UE units)
 local SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick
 local SMART_FLOOR_HEIGHT = 230      -- don't mark a different floor as cleared
 local SMART_MAX_ATTEMPTS = 2       -- per door/evidence, prevents repeat loops
 local SMART_DEBUG = true           -- readable [SMART] entries in UE4SS.log
-local SMART_TARGET_SCAN_S = 15     -- cache expensive object discovery
+local SMART_TARGET_SCAN_S = 12     -- cache expensive object discovery
+local SMART_KEEP_PLAYER_LEADER = true -- prefer native commands with the player as leader; false = legacy AI takeover
+local SMART_PROBE_RANGE = 900       -- search/secure around SWAT if score says there are unresolved items
+local SMART_ARRIVAL_RANGE = 600     -- physical visit heuristic, NOT proof of room cleared
+local SMART_START_GRACE_S = 4       -- let the initial entry activity settle
+local SMART_LOG_EVERY_S = 30       -- throttle repeated diagnosis
 
 local WATCH_AUTO_S = 40             -- how long an autopilot started while walking is watched
 
@@ -471,7 +478,8 @@ end
 local watch_stall   -- forward declaration
 local smart_dispatch -- defined below, game thread only
 
--- AI leader + "friendly killed": the SWATs play on their own
+-- The player remains the squad leader in SMART_KEEP_PLAYER_LEADER mode so
+-- explicit native squad commands remain routable; legacy takeover is optional.
 local function start_auto(ctx)
     local pawn = ctx.pc.Pawn
     if ctx.leader_before == nil then   -- remember the original leader so the autopilot can be cancelled
@@ -482,12 +490,20 @@ local function start_auto(ctx)
         end)
         if ctx.leader_before == nil then ctx.leader_before = false end
     end
-    pcall(function()
-        ctx.mgr.SquadLeader = ctx.swats[1].pawn
-        ctx.pc.PlayerState.bSquadLeader = false
-    end)
-    for _, s in ipairs(ctx.swats) do
-        pcall(function() s.ctl:OnKnownFriendlyKilled(pawn, pawn) end)
+    if SMART_KEEP_PLAYER_LEADER then
+        -- The source-verified AI-led SWAT bug makes long Move/Search commands
+        -- frequently fail. Keep the original human leader for actual SWAT orders.
+        -- We also do NOT fake an ally death (avoids a potential gameplay-hooks conflict).
+        log("[SMART] native-command mode: player retains squad leadership; no fake friendly death")
+    else
+        -- Legacy CostMillion-style AI takeover; optional for comparison only.
+        pcall(function()
+            ctx.mgr.SquadLeader = ctx.swats[1].pawn
+            ctx.pc.PlayerState.bSquadLeader = false
+        end)
+        for _, s in ipairs(ctx.swats) do
+            pcall(function() s.ctl:OnKnownFriendlyKilled(pawn, pawn) end)
+        end
     end
     ctx.auto_on = true
     ctx.phase = "auto"
@@ -596,201 +612,245 @@ local function leader_location(ctx)
     return nil
 end
 
--- ---------------------------------------------------------------- SMART task planner (preview)
--- Uses only confirmed read-only score methods and existing Move / BreachAndClear
--- command signatures. Deliberately does NOT directly write score, report or
--- evidence flags, and does NOT invent an unverified native "CollectEvidence" call.
--- Changes in Game Mechanics is not edited. All UObject reads stay on game thread.
-local function smartlog(message)
-    if SMART_DEBUG then log("[SMART] " .. message) end
+-- ---------------------------------------------------------------- SMART commander v1.2
+-- The documented native team command is SWATManager:GiveSearchAndSecureCommand(
+-- ETeamType::TT_SQUAD [5], FVector position, false).
+-- It tells the GAME's AI to search/secure. It is not a direct ReportTarget or
+-- EvidenceCollection call and must not be reported as completion until scoring changes.
+-- No write to Changes in Game Mechanics, score, reports or evidence fields.
+local function smartlog(s)
+    if SMART_DEBUG then log("[SMART] " .. s) end
 end
 
-local function flag(obj, property)
-    local ok, val = pcall(function() return obj[property] end)
-    return ok and type(val) == "boolean" and val or false
-end
-
-local function property_known(obj, properties)
-    for _, p in ipairs(properties) do
-        local ok, v = pcall(function() return obj[p] end)
-        if ok and type(v) == "boolean" then return v end
+local function known_flag(o, fields)
+    if not valid(o) then return nil end
+    for _, field in ipairs(fields) do
+        local ok, value = pcall(function() return o[field] end)
+        if ok and type(value) == "boolean" then return value end
     end
     return nil
 end
 
-local function find_objects(class_names, max_objects)
-    local result, seen = {}, {}
-    for _, cls in ipairs(class_names) do
+local function get_prop(o, field)
+    if not valid(o) then return nil end
+    local ok, value = pcall(function() return o[field] end)
+    if ok then return value end
+    return nil
+end
+
+local function object_id(o)
+    if not valid(o) then return nil end
+    local ok, fullname = pcall(function() return tostring(o:GetFullName()) end)
+    if ok and fullname and not fullname:find("Default__",1,true) then return fullname end
+    return nil
+end
+
+-- Do not enumerate every actor on every tick. All class aliases are optional:
+-- a build where a class no longer exists simply yields no candidates.
+local function find_objects(classes, limit)
+    local output, seen = {}, {}
+    for _, cls in ipairs(classes) do
         local ok, objects = pcall(FindAllOf, cls)
         if ok and objects then
-            for _, obj in ipairs(objects) do
-                if #result >= max_objects then return result end
-                if valid(obj) then
-                    local ok_name, full = pcall(function() return tostring(obj:GetFullName()) end)
-                    if ok_name and full and not full:find("Default__", 1, true) and not seen[full] then
-                        seen[full] = true
-                        result[#result + 1] = { obj = obj, id = full, short = name(obj) }
-                    end
+            for _, o in ipairs(objects) do
+                if #output >= limit then return output end
+                local id = object_id(o)
+                if id and not seen[id] then
+                    seen[id] = true
+                    output[#output+1] = {obj=o, id=id, short=name(o)}
                 end
             end
         end
     end
-    return result
+    return output
 end
 
+-- Candidates are deliberately broad; resolved actor types are emitted in log
+-- so users can send a real runtime class dump to refine them safely.
 local GLOW_CLASSES = {
     "Glowstick", "GlowStick", "BP_Glowstick_C", "BP_GlowStick_C",
-    "BP_ChemLight_C", "ChemLight", "BP_Chemlight_C",
+    "ChemLight", "BP_Chemlight_C", "BP_ChemLight_C", "GlowStickActor",
+    "BP_ThrowingLight_C", "BP_DeployableGlowStick_C"
 }
-local EVIDENCE_CLASSES = {
-    "DroppedWeapon", "Evidence", "EvidenceActor", "BP_Evidence_C",
-    "BP_DroppedWeapon_C", "WeaponEvidence", "EvidencePickup",
+local EVIDENCE_COMPONENT_CLASSES = {"EvidenceComponent", "EvidenceActorComponent"}
+local EVIDENCE_ACTOR_CLASSES = {
+    "EvidenceActor", "BP_Evidence_C", "DroppedWeapon", "BP_DroppedWeapon_C",
+    "WeaponEvidence", "EvidencePickup", "DroppedItem", "BP_DroppedItem_C"
 }
 local PERSON_CLASSES = {
-    "Character", "BaseCharacter", "BP_Suspect_C", "BP_Civilian_C",
+    "ReadyOrNotCharacter", "BaseCharacter", "Character",
+    "CyberneticsSuspect_C", "CyberneticsCivilian_C", "BP_Suspect_C", "BP_Civilian_C"
 }
 
-local function smart_position(ctx)
-    local positions = {}
-    for _, sw in ipairs(ctx.swats) do
-        local v = loc(sw.pawn)
-        if v then positions[#positions + 1] = v end
+local function command_origin(ctx)
+    local n, x, y, z = 0, 0, 0, 0
+    for _, s in ipairs(ctx.swats or {}) do
+        local p=loc(s.pawn)
+        if p then n=n+1; x=x+p.X; y=y+p.Y; z=z+p.Z end
     end
-    if #positions == 0 then return loc(ctx.pc.Pawn) end
-    local sx, sy, sz = 0, 0, 0
-    for _, v in ipairs(positions) do sx=sx+v.X; sy=sy+v.Y; sz=sz+v.Z end
-    return { X=sx/#positions, Y=sy/#positions, Z=sz/#positions }
+    if n==0 then return loc(ctx.pc.Pawn) end
+    return {X=x/n,Y=y/n,Z=z/n}
 end
 
-local function read_count(manager_obj, fn_name, keys)
-    if not valid(manager_obj) then return nil, nil end
-    local args = {}
+-- The out-parameter convention is documented by MissionObjectiveCounter:
+-- one fresh Lua table per out-parameter, values indexed by declared field name.
+local function get_score_count(mgr, fname, keys)
+    if not valid(mgr) then return nil,nil end
+    local args={}
     for i=1,#keys do args[i]={} end
-    local ok = pcall(function()
-        manager_obj[fn_name](manager_obj, table.unpack(args))
-    end)
-    if not ok then return nil, nil end
-    local values = {}
-    for _, key in ipairs(keys) do
-        for _, a in ipairs(args) do
-            if a[key] ~= nil then values[key] = tonumber(a[key]); break end
+    local ok=pcall(function() mgr[fname](mgr, table.unpack(args)) end)
+    if not ok then return nil,nil end
+    local out={}
+    for _,key in ipairs(keys) do
+        for _,arg in ipairs(args) do
+            if arg[key]~=nil then out[key]=tonumber(arg[key]); break end
         end
     end
-    return values[keys[1]], values[keys[2]]
+    return out[keys[1]],out[keys[2]]
 end
 
-local function score_pending(ctx)
+local function score_snapshot(ctx)
     if not valid(ctx.scoring) then
-        local ok, o = pcall(FindFirstOf, "ScoringManager")
-        ctx.scoring = ok and o or nil
+        local ok,sm=pcall(FindFirstOf,"ScoringManager")
+        if ok then ctx.scoring=sm end
     end
-    local reports, all_reports = read_count(ctx.scoring, "GetReportCount", {"ReportedCount", "TotalReports"})
-    local evidence, all_evidence = read_count(ctx.scoring, "GetEvidenceCount", {"EvidenceCollected", "TotalEvidence"})
-    local pending_reports = reports and all_reports and math.max(0, all_reports-reports) or nil
-    local pending_evidence = evidence and all_evidence and math.max(0, all_evidence-evidence) or nil
-    return pending_evidence, pending_reports, evidence, reports
+    local ec, et = get_score_count(ctx.scoring,"GetEvidenceCount",{"EvidenceCollected","TotalEvidence"})
+    local rc, rt = get_score_count(ctx.scoring,"GetReportCount",{"ReportedCount","TotalReports"})
+    return {
+        ec=ec, et=et, rc=rc, rt=rt,
+        ep=(ec~=nil and et~=nil) and math.max(0,et-ec) or nil,
+        rp=(rc~=nil and rt~=nil) and math.max(0,rt-rc) or nil,
+    }
 end
 
-local function refresh_world(ctx, t)
-    if ctx.world_scan and t - ctx.world_scan < SMART_TARGET_SCAN_S then return end
-    ctx.world_scan = t
-    ctx.glows, ctx.evidence_candidates, ctx.person_candidates = {}, {}, {}
-    for _, item in ipairs(find_objects(GLOW_CLASSES, 256)) do
-        local pos = loc(item.obj)
-        if pos then
-            -- If a glowstick is attached to a character, it has not marked a room.
-            local ok, parent = pcall(function() return item.obj:GetAttachParentActor() end)
-            if not ok or not valid(parent) then ctx.glows[#ctx.glows + 1] = pos end
+local function evidence_is_done(comp, actor)
+    -- Existing reversal notes: EEvidenceActorState Collected=1; values are
+    -- not assumed to have stable Lua enum wrappers across game versions.
+    local state=get_prop(comp,"EvidenceState") or get_prop(actor,"EvidenceState")
+    if state~=nil then
+        local as_number=tonumber(state)
+        if as_number==1 then return true end
+        local as_string=tostring(state)
+        if as_string=="Collected" or as_string:match("%.Collected$") then return true end
+    end
+    return known_flag(comp,{"bIsCollected","bCollected","bIsSecured"})==true
+        or known_flag(actor,{"bIsSecured","bSecured","bCollected","bIsCollected"})==true
+end
+
+local function inserted(target, seen, obj, pos, kind, label)
+    local id=object_id(obj)
+    if not id or not pos or seen[id] then return end
+    seen[id]=true
+    target[#target+1]={id=id, obj=obj, pos=pos, kind=kind, label=label or name(obj)}
+end
+
+local function scan_world(ctx, t)
+    if ctx.smart_world_t and t-ctx.smart_world_t<SMART_TARGET_SCAN_S then return end
+    ctx.smart_world_t=t
+    ctx.smart_glows,ctx.smart_evidence,ctx.smart_people={}, {}, {}
+    local seen_evidence,seen_people={},{}
+    for _,item in ipairs(find_objects(GLOW_CLASSES,500)) do
+        local p=loc(item.obj)
+        if p then
+            local ok,parent=pcall(function() return item.obj:GetAttachParentActor() end)
+            if not ok or not valid(parent) then ctx.smart_glows[#ctx.smart_glows+1]=p end
         end
     end
-    for _, item in ipairs(find_objects(EVIDENCE_CLASSES, 180)) do
-        local done = property_known(item.obj, {"bIsSecured", "bSecured", "bCollected", "bIsCollected", "bEvidenceCollected"})
-        if done ~= true then
-            local pos=loc(item.obj)
-            if pos then ctx.evidence_candidates[#ctx.evidence_candidates+1] = {pos=pos,id=item.id,kind="evidence"} end
+    for _,item in ipairs(find_objects(EVIDENCE_COMPONENT_CLASSES,550)) do
+        local comp=item.obj
+        local owner=get_prop(comp,"Owner")
+        if not valid(owner) then
+            local ok,a=pcall(function() return comp:GetOwner() end)
+            if ok then owner=a end
         end
-    end
-    for _, item in ipairs(find_objects(PERSON_CLASSES, 170)) do
-        local n=item.id:lower()
-        if (n:find("suspect",1,true) or n:find("civilian",1,true) or n:find("hostage",1,true))
-            and not n:find("swat",1,true) and not n:find("player",1,true) then
-            local reported=property_known(item.obj, {"bIsReported", "bReported", "bHasBeenReported", "bWasReported"})
-            local dead=property_known(item.obj, {"bIsDead", "bDead", "bIsUnconscious", "bIsIncapacitated"})
-            local arrested=property_known(item.obj, {"bIsArrested", "bArrested", "bHandcuffed", "bIsHandcuffed"})
-            -- Don't send teammates to a potentially armed active suspect.
-            if reported ~= true and (dead == true or arrested == true) then
-                local pos=loc(item.obj)
-                if pos then ctx.person_candidates[#ctx.person_candidates+1] = {pos=pos,id=item.id,kind="report"} end
+        if valid(owner) and not evidence_is_done(comp,owner) then
+            local p=loc(owner)
+            local n=name(owner):lower()
+            if p and not n:find("collectedevidence",1,true) then
+                inserted(ctx.smart_evidence,seen_evidence,owner,p,"evidence",name(owner))
             end
         end
     end
-    if not ctx.smart_discovery_log then
-        ctx.smart_discovery_log=true
-        smartlog(string.format("world scan: placed glows=%d evidence candidates=%d inactive people=%d",
-            #ctx.glows,#ctx.evidence_candidates,#ctx.person_candidates))
-        if #ctx.glows==0 then smartlog("glowstick class not confirmed on this map; using visited-door cache only") end
-        if #ctx.evidence_candidates==0 and #ctx.person_candidates==0 then
-            smartlog("no reflected action targets; will use native SWAT auto-secure where available")
+    for _,item in ipairs(find_objects(EVIDENCE_ACTOR_CLASSES,350)) do
+        local n=item.short:lower()
+        if not n:find("collectedevidence",1,true) and not evidence_is_done(nil,item.obj) then
+            inserted(ctx.smart_evidence,seen_evidence,item.obj,loc(item.obj),"evidence",item.short)
+        end
+    end
+    for _,item in ipairs(find_objects(PERSON_CLASSES,650)) do
+        local id=item.id:lower()
+        if (id:find("suspect",1,true) or id:find("civilian",1,true)
+            or id:find("hostage",1,true) or id:find("criminal",1,true))
+            and not id:find("swat",1,true) and not id:find("player",1,true) then
+            local person=item.obj
+            local reported=known_flag(person,{"bIsReported","bReported","bHasBeenReported","bWasReported"})
+            local dead=known_flag(person,{"bIsDead","bDead","bIsIncapacitated","bIncapacitated","bIsUnconscious"})
+            local arrested=known_flag(person,{"bIsArrested","bArrested","bHandcuffed","bIsHandcuffed","bIsRestrained"})
+            if reported~=true and (dead==true or arrested==true) then
+                inserted(ctx.smart_people,seen_people,person,loc(person),"report",item.short)
+            end
+        end
+    end
+    if not ctx.smart_classes_logged then
+        ctx.smart_classes_logged=true
+        smartlog(string.format("discovery: glowsticks=%d evidence=%d reportable=%d",
+            #ctx.smart_glows,#ctx.smart_evidence,#ctx.smart_people))
+        if #ctx.smart_glows==0 then
+            smartlog("no glowstick actor recognized: will avoid repeated VISITED doors, but cannot prove glow-marked rooms")
+        end
+        if #ctx.smart_evidence==0 and #ctx.smart_people==0 then
+            smartlog("no reflected targets: native local SearchAndSecure will be used when counters are pending")
         end
     end
 end
 
-local function in_glow_zone(ctx, pos)
-    if not pos then return false end
-    for _, g in ipairs(ctx.glows or {}) do
-        if math.abs(g.Z-pos.Z) <= SMART_FLOOR_HEIGHT and dist2d(g,pos) <= SMART_GLOW_RADIUS then
+local function glow_marked(ctx,point)
+    if not point then return false end
+    for _,g in ipairs(ctx.smart_glows or {}) do
+        if math.abs(g.Z-point.Z)<=SMART_FLOOR_HEIGHT and dist2d(g,point)<=SMART_GLOW_RADIUS then
             return true
         end
     end
     return false
 end
 
-local function pick_pending(ctx, origin, need_evidence, need_report, t)
-    local best, best_score
-    local function consider(list, enabled_kind)
-        if not enabled_kind then return end
-        for _, item in ipairs(list or {}) do
-            local distance=dist(item.pos,origin)
-            local previous=ctx.smart_attempts[item.id]
-            local tries=previous and previous.n or 0
-            if distance < SMART_RANGE and tries < SMART_MAX_ATTEMPTS
-                and (not previous or t-previous.t >= SMART_TASK_S) then
-                -- Prefer short routes; pending evidence/report both outrank new room clearing.
-                local score=distance+(item.kind=="report" and 90 or 0)
-                if not best_score or score<best_score then best,best_score=item,score end
-            end
-        end
-    end
-    consider(ctx.evidence_candidates, need_evidence)
-    consider(ctx.person_candidates, need_report)
-    return best
+local function attempts_ok(ctx,id,t)
+    local a=ctx.smart_attempts[id]
+    return not a or (a.n<SMART_MAX_ATTEMPTS and t-a.t>=SMART_TASK_S)
 end
 
-local function pick_uncleared_door(ctx, origin, t)
-    local best, best_score
-    local entries=find_objects({"Door"}, 280)
-    for _, item in ipairs(entries) do
+local function closest_target(ctx, origin, list, t)
+    local nearest, d0
+    for _,item in ipairs(list or {}) do
+        local d=dist(origin,item.pos)
+        if d<=SMART_RANGE and attempts_ok(ctx,item.id,t) then
+            if not d0 or d<d0 then nearest,d0=item,d end
+        end
+    end
+    return nearest
+end
+
+local function closest_room(ctx, origin, t)
+    local best,best_d
+    for _,item in ipairs(find_objects({"Door"},350)) do
         local door=item.obj
-        if not flag(door,"bIsEditorOnlyActor") then
-            local ok, front, back=pcall(function() return door.FrontThreat, door.BackThreat end)
-            local a=ok and valid(front) and loc(front) or nil
-            local b=ok and valid(back) and loc(back) or nil
-            local dl=loc(door)
-            if a and b and dl then
-                local side=dist(a,origin)<dist(b,origin) and a or b
-                local far=side==a and b or a
-                local d=dist(side,origin)
-                local prev=ctx.smart_attempts[item.id]
-                if d<SMART_RANGE and math.abs(side.Z-origin.Z)<=SMART_FLOOR_HEIGHT
-                    and not in_glow_zone(ctx,far)
-                    and not ctx.smart_visited[item.id]
-                    and (not prev or (prev.n<SMART_MAX_ATTEMPTS and t-prev.t>=SMART_TASK_S)) then
-                    local locked=false
-                    pcall(function() locked=door:IsLocked()==true end)
-                    local score=d+(locked and 300 or 0)
-                    if not best_score or score<best_score then
-                        best={obj=door,id=item.id,side=side,far=far,door_pos=dl,kind="door"}
-                        best_score=score
+        local ok,a,b=pcall(function() return door.FrontThreat,door.BackThreat end)
+        local pa=ok and valid(a) and loc(a) or nil
+        local pb=ok and valid(b) and loc(b) or nil
+        if pa and pb then
+            local near=dist(origin,pa)<=dist(origin,pb) and pa or pb
+            local far=near==pa and pb or pa
+            local d=dist(origin,near)
+            if d<SMART_RANGE and math.abs(origin.Z-near.Z)<=SMART_FLOOR_HEIGHT
+                and not glow_marked(ctx,far) and not ctx.smart_visited[item.id]
+                and attempts_ok(ctx,item.id,t) then
+                local non_main=false
+                pcall(function() non_main=door:IsNonMainSubdoor()==true end)
+                if not non_main then
+                    local score=d
+                    if not best_d or score<best_d then
+                        best={kind="door",obj=door,id=item.id,pos=near,far=far,label=item.short}
+                        best_d=score
                     end
                 end
             end
@@ -799,75 +859,132 @@ local function pick_uncleared_door(ctx, origin, t)
     return best
 end
 
-local function dispatch_task(ctx, item, t, pending_evidence, pending_reports)
-    local ok, err
+local function probe_zone_id(p)
+    -- Coarse region cache, not an actual room identifier.
+    local function round_grid(v) return math.floor(v/SMART_PROBE_RANGE+0.5) end
+    return string.format("probe:%d:%d:%d", round_grid(p.X),round_grid(p.Y),round_grid(p.Z))
+end
+
+local function probe_nearby(ctx,origin,t)
+    if not origin then return nil end
+    local id=probe_zone_id(origin)
+    if attempts_ok(ctx,id,t) and not ctx.smart_visited[id] then
+        return {kind="search",id=id,pos=origin,label="local SearchAndSecure"}
+    end
+    return nil
+end
+
+local function record_attempt(ctx,item,t)
+    local prev=ctx.smart_attempts[item.id]
+    ctx.smart_attempts[item.id]={n=(prev and prev.n or 0)+1,t=t}
+end
+
+local function issue_task(ctx,item,t,score)
+    local used="GiveSearchAndSecureCommand"
+    local ok,err
     if item.kind=="door" then
-        local movement=door_open(item.obj) and BREACH.Move or BREACH.Kick
-        -- Use the verified original signature. Auto-clear is left enabled.
+        used="GiveBreachAndClearCommand"
+        local opening=door_open(item.obj) and BREACH.Move or BREACH.Kick
         ok,err=pcall(function()
-            ctx.mgr:GiveBreachAndClearCommand(item.obj,movement,TEAM_SQUAD,item.side,
+            ctx.mgr:GiveBreachAndClearCommand(item.obj,opening,TEAM_SQUAD,item.pos,
                 nil,nil,false,false,true,true,0,true)
         end)
     else
-        -- Native AI is allowed to arrest/report/secure after approach. No fake score edit.
-        ok,err=pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD,item.pos) end)
+        ok,err=pcall(function()
+            ctx.mgr:GiveSearchAndSecureCommand(TEAM_SQUAD,item.pos,false)
+        end)
+        if not ok then
+            -- Safe fallback: approach only. Never claim this secures/reports anything.
+            used="GiveMoveCommand [fallback: no secure action]"
+            ok,err=pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD,item.pos) end)
+        end
     end
+    record_attempt(ctx,item,t)
     if not ok then
-        smartlog("command failed for "..item.kind..": "..tostring(err))
-        ctx.smart_attempts[item.id]={n=SMART_MAX_ATTEMPTS,t=t}
+        smartlog("command ERROR: "..item.kind.." "..tostring(err))
         return false
     end
-    local previous=ctx.smart_attempts[item.id]
-    ctx.smart_attempts[item.id]={n=(previous and previous.n or 0)+1,t=t}
-    if item.kind=="door" then ctx.smart_visited[item.id]=true end -- dispatched, not guaranteed cleared
-    ctx.smart_task={kind=item.kind,id=item.id,t=t,evidence=pending_evidence,reports=pending_reports}
-    smartlog(string.format("assigned %s; pending evidence=%s reports=%s; attempting %s",
-        item.kind,tostring(pending_evidence),tostring(pending_reports),item.id))
+    ctx.smart_task={kind=item.kind,id=item.id,t=t,pos=item.pos,far=item.far,
+                    ec=score.ec,rc=score.rc, label=item.label}
+    ctx.smart_no_target_logged=nil
+    smartlog(string.format("dispatched %s via %s -> %s (reports %s/%s; evidence %s/%s); not confirmed complete",
+        item.kind,used,item.label or item.id,tostring(score.rc),tostring(score.rt),
+        tostring(score.ec),tostring(score.et)))
     return true
 end
 
-smart_dispatch=function(ctx, t, idle)
-    if not enabled or not ctx.auto_on or ctx.phase=="entry" or ctx.phase=="walk" then return false end
-    if t-(ctx.auto_t or t)<12 then return false end
+local function current_task_result(ctx,t,score)
+    local task=ctx.smart_task
+    if not task then return false end
+    local report_change=score.rc and task.rc and score.rc>task.rc
+    local evidence_change=score.ec and task.ec and score.ec>task.ec
+    if report_change or evidence_change then
+        smartlog(string.format("score progressed after %s: +report=%s +evidence=%s (actor attribution unverified)",
+            task.kind,tostring(report_change),tostring(evidence_change)))
+        if task.kind=="search" then ctx.smart_visited[task.id]=true end
+        ctx.smart_task=nil
+        return false
+    end
+    if task.kind=="door" then
+        -- A glowstick is a room-level indicator. Being physically past the door
+        -- is merely a 'visited' indicator; do NOT log it as a cleared room.
+        if task.far and glow_marked(ctx,task.far) then
+            ctx.smart_visited[task.id]=true
+            smartlog("door excluded: actual glowstick near far side -> "..task.label)
+            ctx.smart_task=nil
+            return false
+        end
+        if task.far and t-task.t>=6 then
+            for _,s in ipairs(ctx.swats) do
+                local p=loc(s.pawn)
+                if p and dist(p,task.far)<=SMART_ARRIVAL_RANGE then
+                    ctx.smart_visited[task.id]=true
+                    smartlog("door VISITED by SWAT (NOT independently confirmed cleared): "..task.label)
+                    ctx.smart_task=nil
+                    return false
+                end
+            end
+        end
+    end
+    if t-task.t<SMART_TASK_S then return true end
+    smartlog("task timeout; not assuming success: "..task.kind.." "..tostring(task.label))
+    ctx.smart_task=nil
+    return false
+end
+
+smart_dispatch=function(ctx,t,idle)
+    if not enabled or not ctx.auto_on or ctx.phase~="auto" then return false end
+    if t-(ctx.auto_t or t)<SMART_START_GRACE_S then return false end
+    if t-(ctx.smart_scan_t or -1e9)<SMART_SCAN_S then return false end
+    ctx.smart_scan_t=t
     ctx.smart_attempts=ctx.smart_attempts or {}
     ctx.smart_visited=ctx.smart_visited or {}
-    if t-(ctx.smart_scan_t or -1e8)<SMART_SCAN_S then return false end
-    ctx.smart_scan_t=t
-    local evidence_pending,reports_pending,evidence_done,reports_done=score_pending(ctx)
-    local task=ctx.smart_task
-    if task then
-        if (task.kind=="report" and reports_done and task.reports_done and reports_done>task.reports_done)
-            or (task.kind=="evidence" and evidence_done and task.evidence_done and evidence_done>task.evidence_done) then
-            smartlog("score increased after assigned "..task.kind.."; activity outcome observed (actor attribution unknown)")
-            ctx.smart_task=nil
-        elseif t-task.t<SMART_TASK_S then
-            return false -- never stomp ongoing report/evidence/breach activities
-        else
-            smartlog("task timed out without confirmed score update: "..task.kind)
-            ctx.smart_task=nil
-        end
+    local score=score_snapshot(ctx)
+    if not ctx.smart_score_logged then
+        ctx.smart_score_logged=true
+        smartlog(string.format("score baseline: report=%s/%s evidence=%s/%s",
+            tostring(score.rc),tostring(score.rt),tostring(score.ec),tostring(score.et)))
     end
-    -- Stay out of the way of active room clearing / reports / pickups.
-    if t-(ctx.smart_last_meaningful_activity or 0)<SMART_ACTIVITY_GRACE_S then return false end
-    if not idle then return false end
-    refresh_world(ctx,t)
-    local origin=smart_position(ctx)
+    scan_world(ctx,t)
+    if current_task_result(ctx,t,score) then return false end
+    if t-(ctx.smart_last_meaningful_activity or -1e9)<SMART_ACTIVITY_GRACE_S then return false end
+    local origin=command_origin(ctx)
     if not origin then return false end
-    local needs_evidence=evidence_pending~=nil and evidence_pending>0
-    local needs_report=reports_pending~=nil and reports_pending>0
-    local task_target=pick_pending(ctx,origin,needs_evidence,needs_report,t)
-    if not task_target then task_target=pick_uncleared_door(ctx,origin,t) end
-    if task_target then
-        local sent=dispatch_task(ctx,task_target,t,evidence_pending,reports_pending)
-        if sent and ctx.smart_task then
-            ctx.smart_task.evidence_done=evidence_done
-            ctx.smart_task.reports_done=reports_done
-        end
-        return sent
+    local target
+    -- priority: SAFE report candidates -> outstanding evidence -> local sweep
+    -- -> unexplored room. Never order an officer toward a known active armed suspect.
+    if score.rp==nil or score.rp>0 then target=closest_target(ctx,origin,ctx.smart_people,t) end
+    if not target and (score.ep==nil or score.ep>0) then
+        target=closest_target(ctx,origin,ctx.smart_evidence,t)
     end
-    if not ctx.smart_no_target_logged then
-        ctx.smart_no_target_logged=true
-        smartlog("no validated nearby target; holding (no repeated fall-in spam). Glows/visited rooms are excluded from re-search")
+    if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
+        target=probe_nearby(ctx,origin,t)
+    end
+    if not target then target=closest_room(ctx,origin,t) end
+    if target then return issue_task(ctx,target,t,score) end
+    if not ctx.smart_no_target_logged or t-ctx.smart_no_target_logged>SMART_LOG_EVERY_S then
+        ctx.smart_no_target_logged=t
+        smartlog("no safe nearby task; hold. Glow-marked/visited doors and failed targets are excluded")
     end
     return false
 end
@@ -879,13 +996,15 @@ function watch_stall(s, ctx, token)
     if not validate(ctx) or not name(ctx.pc.Pawn):find("^BasePlayer") then return end
     local t=now()
     local sn=ctx.stall_snap
+    -- Planner owns order pacing; it can issue a safe task before the squad
+    -- becomes fully stuck. Active native tasks have their own timeout/grace.
+    local sent=smart_dispatch(ctx,t,false)
     if not sn then
         ctx.stall_snap={t=t,pos=snapshot(ctx)}
     elseif t-sn.t>=STALL_S then
         local moved=count_moved(ctx,sn.pos)
         local activity=(ctx.smart_last_meaningful_activity or 0)>sn.t
         local idle=moved==0 and not activity
-        local sent=smart_dispatch(ctx,t,idle)
         -- Unlike v1.0, DO NOT endlessly send a move-to-leader command.
         if idle and not sent and not ctx.smart_task then
             ctx.smart_hold_n=(ctx.smart_hold_n or 0)+1
@@ -1049,7 +1168,7 @@ local function toggle()
             cancel_auto(ctx)          -- the player is the squad leader again
             ctx.resume_auto = true
         end
-        notify("autopilot OFF - you lead the squad")
+        notify("autopilot OFF - manual orders only")
     else
         enabled = true
         local t = now()
@@ -1065,7 +1184,7 @@ local function toggle()
             if ctx.resume_t then ctx.resume_t = t + RESUME_S end
             if ctx.rescue then ctx.rescue.t = t end
         end
-        notify("autopilot ON - the AI leads the squad")
+        notify("autopilot ON - Smart Commander issues native squad orders")
     end
 end
 
