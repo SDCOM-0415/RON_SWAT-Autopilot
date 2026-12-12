@@ -855,7 +855,21 @@ local function start_mission(s)
                 log(string.format("no entry door recognised (doors=%d, outside openings=%d) -> stopping", st.total, st.volumes))
                 return
             end
-            local e = list[math.random(#list)]
+            -- Prefer the outside entrance closest to the player's spawn position.
+            -- The original random choice can send the squad across an inaccessible map section.
+            local e = list[1]
+            local origin = loc(pc.Pawn)
+            if origin then
+                local best_distance = dist2d(e.dl, origin)
+                for _, candidate in ipairs(list) do
+                    local d = dist2d(candidate.dl, origin)
+                    if d < best_distance then
+                        best_distance = d
+                        e = candidate
+                    end
+                end
+                log(string.format("nearest entry selected: distance %.0f UE units", best_distance))
+            end
             local dx, dy = e.outside.X - e.inside.X, e.outside.Y - e.inside.Y
             local n = math.sqrt(dx * dx + dy * dy)
             if n < 1 then dx, dy, n = 1, 0, 1 end
