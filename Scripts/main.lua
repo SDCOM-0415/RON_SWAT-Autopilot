@@ -19,8 +19,8 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.3.2-game-mechanics-compat-hud"
-local MOD_AUTHOR = "CostMillion (unofficial Smart Commander + GameMechanics compatibility patch)"
+local MOD_VERSION = "1.4.0-captain-first-dual-team-subtitles"
+local MOD_AUTHOR = "CostMillion (unofficial Captain First dual-team extension)"
 
 -- ---------------------------------------------------------------- settings
 local DEBUG = true                  -- true: print detailed logs in the UE4SS console
@@ -80,7 +80,7 @@ local WATCH_AUTO_S = 40             -- how long an autopilot started while walki
 -- ---------------------------------------------------------------- state
 local current = nil                 -- context of the entry in progress
 local session = 0                   -- incremented at every mission start (cancels old chains)
-local enabled = true                -- autopilot switched on (default: full auto)
+local enabled = true                -- F8: autonomous RED sweep + BLUE cover, or manual only
 local last_toggle = 0               -- debounce of the toggle key
 
 math.randomseed(os.time())
@@ -116,162 +116,280 @@ local function now()
     return os.clock()   -- fallback (not pause-aware)
 end
 
--- ---------------------------------------------------------------- F8 HUD toast
--- Do NOT use KismetSystemLibrary.PrintString: it caused native crashes on this
--- game's Shipping build. Instead attach a tiny, reusable UMG widget to the
--- already existing character HUD overlay. All UObject calls are made by the
--- F8 handler after ExecuteInGameThread. The toast never changes game state.
-local HUD_STATUS_SECONDS = 3
+-- ---------------------------------------------------------------- captain first / native Red + Blue roles
+-- Never guess team enum values: a wrong value could redirect orders to Gold or another team.
+-- ETeamType values are discovered from the running game (UE4SS UEnum reflection).
+local TEAM_RED, TEAM_BLUE = nil, nil
+local roles_checked = false
+local own_command_depth = 0
+local GUARD_TASK_RADIUS = 780       -- only safe people/evidence close to the captain
+local GUARD_REJOIN_RADIUS = 700     -- do not let the entire escort team wander away
+local GUARD_REISSUE_S = 18         -- throttles rejoin commands
+local GUARD_SCAN_S = 8
+local GUARD_TASK_COOLDOWN_S = 7
+local function split_roles() return type(TEAM_RED)=="number" and type(TEAM_BLUE)=="number" and TEAM_RED~=TEAM_BLUE end
+local function team_sweep() return split_roles() and TEAM_RED or TEAM_SQUAD end
+local function team_guard() return split_roles() and TEAM_BLUE or nil end
+local function own_order(fn)
+    own_command_depth=own_command_depth+1
+    local ok, result=pcall(fn)
+    own_command_depth=math.max(0,own_command_depth-1)
+    return ok,result
+end
+local function discover_roles()
+    if roles_checked then return split_roles() end
+    roles_checked=true
+    local paths={"/Script/ReadyOrNot.ETeamType", "/Script/ReadyOrNot.ESWATTeamType", "/Script/ReadyOrNot.ESWATTeam"}
+    for _,path in ipairs(paths) do
+        local ok,e=pcall(StaticFindObject,path)
+        if ok and e~=nil then
+            local r,b,g=nil,nil,nil
+            local worked,err=pcall(function()
+                e:ForEachName(function(k,v)
+                    local n=tostring(k:ToString()):upper()
+                    if n:match("RED$") or n:match("_RED$") then r=v end
+                    if n:match("BLUE$") or n:match("_BLUE$") then b=v end
+                    if n:find("SQUAD",1,true) or n:find("GOLD",1,true) then g=v end
+                    return false
+                end)
+            end)
+            if worked and type(r)=="number" and type(b)=="number" and r~=b and r~=g and b~=g then
+                TEAM_RED,TEAM_BLUE=r,b
+                log(string.format("[TEAM] reflected ETeamType: RED=%s BLUE=%s GOLD=%s (%s)",tostring(r),tostring(b),tostring(g),path))
+                return true
+            end
+            log("[TEAM] enum found but RED/BLUE unresolved: "..path.." ("..tostring(err)..")")
+        end
+    end
+    log("[TEAM] cannot safely discover RED/BLUE; keeping vanilla GOLD commands (no unsupported numeric guesses)")
+    return false
+end
+-- Native captain orders set a permanent per-element pause until the next F8
+-- OFF -> ON cycle. This is stricter than a small timeout: the captain wins.
+local function captain_lock(ctx,team,method)
+    if not ctx or not enabled then return end
+    ctx.manual_locks=ctx.manual_locks or {}
+    if not split_roles() or team==TEAM_SQUAD or team==nil then
+        ctx.manual_locks.red=true; ctx.manual_locks.blue=true
+    elseif team==TEAM_RED then ctx.manual_locks.red=true
+    elseif team==TEAM_BLUE then ctx.manual_locks.blue=true
+    else ctx.manual_locks.red=true; ctx.manual_locks.blue=true end
+    if ctx.manual_locks.red then ctx.smart_task=nil end
+    if ctx.manual_locks.blue then ctx.guard_task=nil end
+    if not ctx.manual_message or ctx.manual_message~=method then
+        ctx.manual_message=method
+        log("[CAPTAIN] external order takes precedence: "..method.." team="..tostring(team).."; affected auto team paused until F8 off/on")
+    end
+end
+local function role_blocked(ctx,which)
+    return ctx and ctx.manual_locks and ctx.manual_locks[which]==true
+end
+local function decode_team(param)
+    if param==nil then return nil end
+    local ok,v=pcall(function() return param:get() end)
+    if ok then param=v end
+    if type(param)=="number" then return param end
+    if type(param)=="table" then
+        for k,v in pairs(param) do
+            if type(v)=="number" and tostring(k):upper():find("TT_",1,true) then return v end
+        end
+    end
+    local n=tonumber(param)
+    if n then return n end
+    local s=tostring(param):upper()
+    if s:find("SQUAD",1,true) or s:find("GOLD",1,true) then return TEAM_SQUAD end
+    if split_roles() and s:find("RED",1,true) then return TEAM_RED end
+    if split_roles() and s:find("BLUE",1,true) then return TEAM_BLUE end
+    return nil -- conservative: unknown manual command pauses both teams
+end
+local function monitor_captain_commands()
+    -- These are the documented/reflected native methods used by the game UI.
+    -- Some builds expose extra forms that will be registered when available.
+    local methods={"GiveMoveCommand","GiveSearchAndSecureCommand","GiveBreachAndClearCommand",
+       "GiveFallInCommand","GiveFallinCommand","GiveCoverCommand","GiveHoldCommand",
+       "GiveStackUpCommand","GiveArrestCommand","GiveReportCommand","GiveInteractCommand",
+       "GiveWedgeCommand","GiveExecuteCommand"}
+    local registered=0
+    for _,method in ipairs(methods) do
+        local path="/Script/ReadyOrNot.SWATManager:"..method
+        local ok=pcall(RegisterHook,path,function(self,first,second,third)
+            if own_command_depth>0 or not enabled or not current then return end
+            local okself,source=pcall(function() return self:get() end)
+            if okself and valid(source) and valid(current.mgr) then
+                local oka,a=pcall(function() return tostring(source:GetFullName()) end)
+                local okb,b=pcall(function() return tostring(current.mgr:GetFullName()) end)
+                if oka and okb and a~=b then return end
+            end
+            local team=nil
+            -- For door commands, first argument is the Door; ETeamType is third.
+            if method=="GiveBreachAndClearCommand" then team=decode_team(third)
+            else team=decode_team(first) end
+            captain_lock(current,team,method)
+        end)
+        if ok then registered=registered+1 end
+    end
+    log("[CAPTAIN] native order hooks registered="..registered.."; unhookable/modded commands may still require F8 manual mode")
+end
+
+-- ---------------------------------------------------------------- subtitle-style F8 indicator
+-- FSubtitleManager is a non-reflected native C++ class in this game build;
+-- calling it as a UObject is not safe. A standalone, non-interactive UMG line
+-- at the game's subtitle position is reliable when an active character HUD exists.
+-- Fixes old overlay slot placement: CanvasPanel MUST use AddChildToCanvas,
+-- anchors and alignment. The old AddChildToOverlay path might attach but not render.
+local HUD_STATUS_SECONDS = 3.6
 local HUD_NAME = "W_HumanCharacter_HUD_V2_C"
-local HUD_PREFIX = "SAP_F8Status_"
-local hud_toast = { border = nil, text = nil, hud = nil, root = nil, serial = 0 }
+local HUD_PREFIX = "SAP_Caption_"
+local hud_toast = { border=nil, text=nil, root=nil, hud=nil, serial=0, ready=false }
 local hud_name_counter = 0
 local hud_class_cache = {}
-local hud_pinned_names = {} -- keep generated FName strings alive for UE4SS
-local hud_warning_shown = false
-
-local function hud_class(name_part)
-    if hud_class_cache[name_part] then return hud_class_cache[name_part] end
-    local ok, obj = pcall(StaticFindObject, "/Script/UMG." .. name_part)
-    if ok and valid(obj) then hud_class_cache[name_part] = obj; return obj end
+local hud_pinned_names = {}
+local hud_last_warning = ""
+local function hud_class(part)
+    if hud_class_cache[part] then return hud_class_cache[part] end
+    local ok,v=pcall(StaticFindObject,"/Script/UMG."..part)
+    if ok and valid(v) then hud_class_cache[part]=v; return v end
     return nil
 end
-
-local function hud_construct(name_part, outer, identified)
-    local cls = hud_class(name_part)
+local function hud_construct(part,outer,identified)
+    local cls=hud_class(part)
     if not cls then return nil end
-    local ok, obj
+    local ok,v
     if identified then
-        hud_name_counter = hud_name_counter + 1
-        local n = HUD_PREFIX .. tostring(hud_name_counter)
-        hud_pinned_names[#hud_pinned_names + 1] = n
-        ok, obj = pcall(function() return StaticConstructObject(cls, outer, FName(n)) end)
+        hud_name_counter=hud_name_counter+1
+        local n=HUD_PREFIX..tostring(hud_name_counter)
+        hud_pinned_names[#hud_pinned_names+1]=n
+        ok,v=pcall(function() return StaticConstructObject(cls,outer,FName(n)) end)
     else
-        ok, obj = pcall(function() return StaticConstructObject(cls, outer) end)
+        ok,v=pcall(function() return StaticConstructObject(cls,outer) end)
     end
-    if ok and valid(obj) then return obj end
+    if ok and valid(v) then return v end
     return nil
 end
-
 local function hud_find()
-    local ok, list = pcall(FindAllOf, HUD_NAME)
-    if not ok or type(list) ~= "table" then return nil, nil end
-    for _, hud in ipairs(list) do
-        if valid(hud) then
-            local okname, fullname = pcall(function() return hud:GetFullName() end)
-            if okname and not tostring(fullname):find("Default__", 1, true) then
-                local okroot, root = pcall(function() return hud.CanvasPanel_Root end)
-                if okroot and valid(root) then return hud, root end
+    local ok,list=pcall(FindAllOf,HUD_NAME)
+    if not ok or type(list)~="table" then return nil,nil end
+    local best,best_root,best_score=nil,nil,-1
+    for _,h in ipairs(list) do
+        if valid(h) then
+            local okname,n=pcall(function() return tostring(h:GetFullName()) end)
+            if okname and not n:find("Default__",1,true) then
+                local okroot,root=pcall(function() return h.CanvasPanel_Root end)
+                if okroot and valid(root) then
+                    local score=0
+                    local okviewport,v=pcall(function() return h:IsInViewport() end)
+                    if okviewport and v==true then score=score+2 end
+                    local okvis,vis=pcall(function() return h:GetVisibility() end)
+                    if okvis and tostring(vis)~="1" and tostring(vis)~="2" then score=score+1 end
+                    if score>best_score then best,best_root,best_score=h,root,score end
+                end
             end
         end
     end
-    return nil, nil
+    return best,best_root
 end
-
-local function hud_remove_stale(root)
-    local ok, count = pcall(function() return root:GetChildrenCount() end)
-    if not ok or type(count) ~= "number" then return end
-    -- Collect first, since removing a widget changes its sibling indices.
-    local stale = {}
-    for i = 0, count - 1 do
-        local success, widget = pcall(function() return root:GetChildAt(i) end)
-        if success and valid(widget) then
-            local okname, wname = pcall(function() return widget:GetFName():ToString() end)
-            if okname and type(wname) == "string" and wname:sub(1, #HUD_PREFIX) == HUD_PREFIX then
-                stale[#stale + 1] = widget
-            end
-        end
+local function hud_fail(reason)
+    if reason~=hud_last_warning then
+        hud_last_warning=reason
+        log("[SUBTITLE] unavailable: "..reason.." (F8 toggle remains functional)")
     end
-    for _, widget in ipairs(stale) do
-        pcall(function() root:RemoveChild(widget) end)
-    end
+    return false
 end
-
 local function hud_attach()
-    local hud, root = hud_find()
-    if not hud then return false end
+    local hud,root=hud_find()
+    if not valid(hud) or not valid(root) then return hud_fail("no active character HUD / CanvasPanel_Root") end
     if valid(hud_toast.border) and valid(hud_toast.text)
-        and hud_toast.hud == hud and hud_toast.root == root then
-        return true
-    end
-    hud_remove_stale(root)
-    local border = hud_construct("Border", hud, true)
-    local label  = hud_construct("TextBlock", hud, false)
-    if not border or not label then return false end
-
-    -- Existing game font is preferable to a font-file dependency.
+       and hud_toast.hud==hud and hud_toast.root==root then return true end
+    local border=hud_construct("Border",hud,true)
+    local label=hud_construct("TextBlock",hud,false)
+    if not valid(border) or not valid(label) then return hud_fail("unable to construct Border/TextBlock") end
+    -- Borrow native font to support the game's locale, including Chinese where possible.
     pcall(function()
-        local donor = hud.CommandTriggerKey_Text
-        if valid(donor) then label.Font = donor.Font end
+        local donor=hud.CommandTriggerKey_Text
+        if valid(donor) then label.Font=donor.Font end
     end)
-    pcall(function() label:SetJustification(1) end) -- Center
-    pcall(function() label:SetRenderScale(FVector2D(1.35, 1.35)) end)
-    pcall(function() label:SetColorAndOpacity({
-        SpecifiedColor = { R = 1.0, G = 1.0, B = 1.0, A = 1.0 },
-        ColorUseRule = 0,
-    }) end)
-    pcall(function() border:SetPadding({Left=22, Top=14, Right=22, Bottom=14}) end)
-    local added = pcall(function() border:AddChild(label) end)
-    if not added then return false end
-    local ok, slot = pcall(function() return root:AddChildToOverlay(border) end)
-    if not ok or not valid(slot) then return false end
-    pcall(function() slot:SetHorizontalAlignment(2) end) -- Center
-    pcall(function() slot:SetVerticalAlignment(1) end)   -- Top
-    pcall(function() slot:SetPadding({Left=0, Top=65, Right=0, Bottom=0}) end)
-    pcall(function() border:SetVisibility(1) end) -- Collapsed until toggled
-    hud_toast.border, hud_toast.text, hud_toast.hud, hud_toast.root = border, label, hud, root
-    print("[" .. MOD_NAME .. "] [HUD] F8 toast attached to in-game HUD\n")
+    pcall(function() label:SetJustification(1) end)
+    pcall(function() label:SetColorAndOpacity({SpecifiedColor={R=1,G=1,B=1,A=1},ColorUseRule=0}) end)
+    pcall(function() border:SetPadding({Left=20,Top=9,Right=20,Bottom=9}) end)
+    local okchild=pcall(function() border:AddChild(label) end)
+    if not okchild then return hud_fail("border cannot contain text") end
+    local ok,slot=pcall(function() return root:AddChildToCanvas(border) end)
+    local mode="canvas"
+    if not ok or not valid(slot) then
+        ok,slot=pcall(function() return root:AddChildToOverlay(border) end)
+        mode="overlay"
+    end
+    if not ok or not valid(slot) then return hud_fail("Canvas/Overlay attachment failed") end
+    local placed=false
+    if mode=="canvas" then
+        local a=pcall(function()
+            -- bottom-centre relative to viewport; no world-space dependence.
+            slot:SetAnchors({Minimum={X=0.5,Y=0.86},Maximum={X=0.5,Y=0.86}})
+            slot:SetAlignment({X=0.5,Y=0.5})
+            slot:SetPosition({X=0,Y=0})
+            slot:SetAutoSize(true)
+            slot:SetZOrder(500)
+        end)
+        placed=a
+    else
+        placed=pcall(function()
+            slot:SetHorizontalAlignment(2) -- HAlign_Center
+            slot:SetVerticalAlignment(3)   -- VAlign_Bottom
+            slot:SetPadding({Left=0,Top=0,Right=0,Bottom=105})
+        end)
+    end
+    if not placed and mode=="canvas" then
+        pcall(function() root:RemoveChild(border) end)
+        local ok2,slot2=pcall(function() return root:AddChildToOverlay(border) end)
+        if ok2 and valid(slot2) then
+            mode="overlay"
+            placed=pcall(function()
+                slot2:SetHorizontalAlignment(2)
+                slot2:SetVerticalAlignment(3)
+                slot2:SetPadding({Left=0,Top=0,Right=0,Bottom=105})
+            end)
+        end
+    end
+    if not placed then
+        pcall(function() root:RemoveChild(border) end)
+        return hud_fail("attached but slot could not be positioned ("..mode..")")
+    end
+    pcall(function() border:SetVisibility(1) end)
+    hud_toast.border,hud_toast.text,hud_toast.hud,hud_toast.root=border,label,hud,root
+    hud_last_warning=""
+    log("[SUBTITLE] attached to active HUD: layout="..mode.." bottom-centre, not native dialogue subtitles")
     return true
 end
-
--- Must be invoked on the game thread. A failed HUD lookup does not affect
--- the actual F8 toggle, and no risky native PrintString fallback is attempted.
-local function hud_show_status(on)
-    hud_toast.serial = hud_toast.serial + 1
-    local serial = hud_toast.serial
-    if not hud_attach() then
-        if not hud_warning_shown then
-            hud_warning_shown = true
-            print("[" .. MOD_NAME .. "] [HUD] status toast unavailable (character HUD not ready); F8 itself still works\n")
-        end
-        return
-    end
-    local label = on and "自动行动已开启  |  AUTOPILOT ON" or "自动行动已关闭  |  AUTOPILOT OFF"
-    local bg = on and {R=0.06, G=0.32, B=0.19, A=0.92}
-                   or {R=0.45, G=0.11, B=0.11, A=0.92}
-    -- Colour is best-effort: a binding that rejects the colour struct must
-    -- never suppress the text or the state notification itself.
-    local tintOk = pcall(function() hud_toast.border:SetBrushColor(bg) end)
-    if not tintOk then
-        pcall(function()
-            hud_toast.border:SetBrushColor(FLinearColor(bg.R, bg.G, bg.B, bg.A))
-        end)
-    end
-    local statusOk = pcall(function()
-        hud_toast.text:SetText(FText(label))
-        hud_toast.border:SetVisibility(3) -- HitTestInvisible; does not steal controls
+local function hud_show_caption(text,on)
+    hud_toast.serial=hud_toast.serial+1
+    local serial=hud_toast.serial
+    if not hud_attach() then return end
+    local bg=on and {R=.045,G=.19,B=.13,A=.87} or {R=.26,G=.08,B=.08,A=.87}
+    local tint_ok=pcall(function() hud_toast.border:SetBrushColor(bg) end)
+    if not tint_ok then pcall(function()
+        hud_toast.border:SetBrushColor(FLinearColor(bg.R,bg.G,bg.B,bg.A))
+    end) end
+    local ok,e=pcall(function()
+        hud_toast.text:SetText(FText(text))
+        hud_toast.border:SetVisibility(3) -- non interactive
     end)
-    if not statusOk then
-        print("[" .. MOD_NAME .. "] [HUD] could not update status toast; see UE4SS/UMG compatibility\n")
-        return
-    end
-    print("[" .. MOD_NAME .. "] [HUD] visible toggle toast: " .. (on and "ON" or "OFF") .. "\n")
-    ExecuteWithDelay(HUD_STATUS_SECONDS * 1000, function()
+    if not ok then return hud_fail("caption update failed: "..tostring(e)) end
+    log("[SUBTITLE] caption visible="..tostring(on).." "..text)
+    ExecuteWithDelay(math.floor(HUD_STATUS_SECONDS*1000),function()
         ExecuteInGameThread(function()
-            if serial ~= hud_toast.serial then return end -- a newer press owns it
+            if serial~=hud_toast.serial then return end
             if valid(hud_toast.border) then
-                pcall(function() hud_toast.border:SetVisibility(1) end) -- Collapsed
+                pcall(function() hud_toast.border:SetVisibility(1) end)
             end
         end)
     end)
 end
-
-local function notify(text)
-    print("[" .. MOD_NAME .. "] " .. text .. "\n")
-    if text:find("autopilot ON", 1, true) then
-        hud_show_status(true)
-    elseif text:find("autopilot OFF", 1, true) then
-        hud_show_status(false)
+local function notify(text,on)
+    log(text)
+    if type(on)=="boolean" then
+        local sub=on and "[SWAT] 自动指挥开启：红队清房，蓝队护卫并处理证物" 
+                    or "[SWAT] 自动指挥关闭：全部交由队长指挥"
+        hud_show_caption(sub,on)
     end
 end
 
@@ -539,9 +657,9 @@ local function launch_scenario(ctx, replay)
     local style = replay and (((ctx.style or 0) + 1) % 4) or math.random(0, 3)   -- EStackUpStyle: 0 Auto, 1 Split, 2 Left, 3 Right
     ctx.style = style
     local path = ctx.paths[c.t]
-    local ok, err = pcall(function()
+    local ok, err = own_order(function()
         -- bAutoClear / bLastAutoClear = true: same as "... and clear"
-        ctx.mgr:GiveBreachAndClearCommand(ctx.door, BREACH[c.t], TEAM_SQUAD, ctx.point,
+        ctx.mgr:GiveBreachAndClearCommand(ctx.door, BREACH[c.t], team_sweep(), ctx.point,
             class(path ~= "none" and path or nil), class(gren.cls),
             false, false, true, true, style, true)
     end)
@@ -570,7 +688,7 @@ local function validate(ctx)
                 ctx.count_t = t
                 if #fresh > #ctx.swats and ctx.phase == "walk" then
                     -- new SWATs missed the first order: give it again so they walk to the door too
-                    pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD, ctx.point) end)
+                    own_order(function() ctx.mgr:GiveMoveCommand(team_sweep(), ctx.point) end)
                     ctx.ref_t = t
                     log("new SWATs -> move order given again")
                 end
@@ -602,7 +720,7 @@ local function mean_distance(ctx, p)
         local l = loc(s.pawn)
         if l then v[#v + 1] = dist(l, p) end
     end
-    return best_mean(v, ACTIVE_SWAT, true) or 1e12
+    return best_mean(v, split_roles() and 2 or ACTIVE_SWAT, true) or 1e12
 end
 
 -- average depth of the leading SWATs past the door (positive = inside)
@@ -612,7 +730,7 @@ local function mean_depth(ctx)
         local l = loc(s.pawn)
         if l then v[#v + 1] = (l.X - ctx.dl.X) * ctx.nx + (l.Y - ctx.dl.Y) * ctx.ny end
     end
-    return best_mean(v, ACTIVE_SWAT, false) or -1e12
+    return best_mean(v, split_roles() and 2 or ACTIVE_SWAT, false) or -1e12
 end
 
 -- DEBUG only: where each SWAT is and what it last did (shows which ones the game really manages)
@@ -663,8 +781,8 @@ end
 -- ---------------------------------------------------------------- rescue: door open but SWATs outside
 -- Same as the manual "move and clear" order (SC_MoveAndClear) on an ALREADY open door.
 local function move_and_clear(ctx)
-    local ok, err = pcall(function()
-        ctx.mgr:GiveBreachAndClearCommand(ctx.door, BREACH.Move, TEAM_SQUAD, ctx.point,
+    local ok, err = own_order(function()
+        ctx.mgr:GiveBreachAndClearCommand(ctx.door, BREACH.Move, team_sweep(), ctx.point,
             nil, nil, false, false, true, true, 0, true)
     end)
     log("[RESCUE] move and clear ok=" .. tostring(ok) .. (ok and "" or (" " .. tostring(err))))
@@ -678,7 +796,7 @@ local function start_rescue(ctx)
         start_auto(ctx)
         return true
     end
-    pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD, ctx.point) end)
+    own_order(function() ctx.mgr:GiveMoveCommand(team_sweep(), ctx.point) end)
     ctx.rescue = { step = "move", t = now() }
     log("[RESCUE #" .. ctx.rescue_n .. "] not inside -> move to the door")
     return false
@@ -809,12 +927,26 @@ local PERSON_CLASSES = {
 }
 
 local function command_origin(ctx)
-    local n, x, y, z = 0, 0, 0, 0
-    for _, s in ipairs(ctx.swats or {}) do
+    local player_pos=loc(ctx.pc.Pawn)
+    local entries={}
+    for _,s in ipairs(ctx.swats or {}) do
         local p=loc(s.pawn)
-        if p then n=n+1; x=x+p.X; y=y+p.Y; z=z+p.Z end
+        if p then entries[#entries+1]={pos=p,d=player_pos and dist(p,player_pos) or 0} end
     end
-    if n==0 then return loc(ctx.pc.Pawn) end
+    if #entries==0 then return player_pos end
+    -- With separate RED/BLUE roles, BLUE follows the player while RED advances.
+    -- When game team membership is not exposed, use the two forward-most
+    -- officers (relative to the player) to plan RED tasks, not the full
+    -- four-officer centroid which would pull RED back toward its escort.
+    if split_roles() and #entries>=4 then
+        table.sort(entries,function(a,b) return a.d>b.d end)
+    end
+    local n=split_roles() and math.min(2,#entries) or #entries
+    local x,y,z=0,0,0
+    for i=1,n do
+        local p=entries[i].pos
+        x=x+p.X;y=y+p.Y;z=z+p.Z
+    end
     return {X=x/n,Y=y/n,Z=z/n}
 end
 
@@ -1006,24 +1138,26 @@ local function record_attempt(ctx,item,t)
     ctx.smart_attempts[item.id]={n=(prev and prev.n or 0)+1,t=t}
 end
 
-local function issue_task(ctx,item,t,score)
+local function issue_task(ctx,item,t,score,team,slot_name)
+    team=team or team_sweep()
+    slot_name=slot_name or "smart_task"
     local used="GiveSearchAndSecureCommand"
     local ok,err
     if item.kind=="door" then
         used="GiveBreachAndClearCommand"
         local opening=door_open(item.obj) and BREACH.Move or BREACH.Kick
-        ok,err=pcall(function()
-            ctx.mgr:GiveBreachAndClearCommand(item.obj,opening,TEAM_SQUAD,item.pos,
+        ok,err=own_order(function()
+            ctx.mgr:GiveBreachAndClearCommand(item.obj,opening,team,item.pos,
                 nil,nil,false,false,true,true,0,true)
         end)
     else
-        ok,err=pcall(function()
-            ctx.mgr:GiveSearchAndSecureCommand(TEAM_SQUAD,item.pos,false)
+        ok,err=own_order(function()
+            ctx.mgr:GiveSearchAndSecureCommand(team,item.pos,false)
         end)
         if not ok then
             -- Safe fallback: approach only. Never claim this secures/reports anything.
             used="GiveMoveCommand [fallback: no secure action]"
-            ok,err=pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD,item.pos) end)
+            ok,err=own_order(function() ctx.mgr:GiveMoveCommand(team,item.pos) end)
         end
     end
     record_attempt(ctx,item,t)
@@ -1031,17 +1165,18 @@ local function issue_task(ctx,item,t,score)
         smartlog("command ERROR: "..item.kind.." "..tostring(err))
         return false
     end
-    ctx.smart_task={kind=item.kind,id=item.id,obj=item.obj,t=t,pos=item.pos,far=item.far,
+    ctx[slot_name]={kind=item.kind,id=item.id,obj=item.obj,t=t,pos=item.pos,far=item.far,
                     ec=score.ec,rc=score.rc, label=item.label}
     ctx.smart_no_target_logged=nil
     smartlog(string.format("dispatched %s via %s -> %s (reports %s/%s; evidence %s/%s); not confirmed complete",
-        item.kind,used,item.label or item.id,tostring(score.rc),tostring(score.rt),
+        (slot_name=="guard_task" and "BLUE " or "RED ")..item.kind,used,item.label or item.id,tostring(score.rc),tostring(score.rt),
         tostring(score.ec),tostring(score.et)))
     return true
 end
 
-local function current_task_result(ctx,t,score)
-    local task=ctx.smart_task
+local function current_task_result(ctx,t,score,slot_name)
+    slot_name=slot_name or "smart_task"
+    local task=ctx[slot_name]
     if not task then return false end
     -- A component/object transition is stronger evidence for this SPECIFIC
     -- target than a global scoring count, which GameMechanics may reshape.
@@ -1050,14 +1185,14 @@ local function current_task_result(ctx,t,score)
         ctx.smart_resolved=ctx.smart_resolved or {}
         ctx.smart_resolved[task.id]=true
         smartlog("[COMPAT] actor reports confirmed state: "..tostring(task.label))
-        ctx.smart_task=nil
+        ctx[slot_name]=nil
         return false
     end
     if task.kind=="evidence" and valid(task.obj) and evidence_is_done(nil,task.obj) then
         ctx.smart_resolved=ctx.smart_resolved or {}
         ctx.smart_resolved[task.id]=true
         smartlog("[COMPAT] evidence actor shows collected state: "..tostring(task.label))
-        ctx.smart_task=nil
+        ctx[slot_name]=nil
         return false
     end
     local report_change=score.rc and task.rc and score.rc>task.rc
@@ -1066,7 +1201,7 @@ local function current_task_result(ctx,t,score)
         smartlog(string.format("score progressed after %s: +report=%s +evidence=%s (actor attribution unverified)",
             task.kind,tostring(report_change),tostring(evidence_change)))
         if task.kind=="search" then ctx.smart_visited[task.id]=true end
-        ctx.smart_task=nil
+        ctx[slot_name]=nil
         return false
     end
     if task.kind=="door" then
@@ -1075,7 +1210,7 @@ local function current_task_result(ctx,t,score)
         if task.far and glow_marked(ctx,task.far) then
             ctx.smart_visited[task.id]=true
             smartlog("door excluded: actual glowstick near far side -> "..task.label)
-            ctx.smart_task=nil
+            ctx[slot_name]=nil
             return false
         end
         if task.far and t-task.t>=6 then
@@ -1084,7 +1219,7 @@ local function current_task_result(ctx,t,score)
                 if p and dist(p,task.far)<=SMART_ARRIVAL_RANGE then
                     ctx.smart_visited[task.id]=true
                     smartlog("door VISITED by SWAT (NOT independently confirmed cleared): "..task.label)
-                    ctx.smart_task=nil
+                    ctx[slot_name]=nil
                     return false
                 end
             end
@@ -1092,12 +1227,12 @@ local function current_task_result(ctx,t,score)
     end
     if t-task.t<SMART_TASK_S then return true end
     smartlog("task timeout; not assuming success: "..task.kind.." "..tostring(task.label))
-    ctx.smart_task=nil
+    ctx[slot_name]=nil
     return false
 end
 
 smart_dispatch=function(ctx,t,idle)
-    if not enabled or not ctx.auto_on or ctx.phase~="auto" then return false end
+    if not enabled or not ctx.auto_on or ctx.phase~="auto" or role_blocked(ctx,"red") then return false end
     if t-(ctx.auto_t or t)<SMART_START_GRACE_S then return false end
     if t-(ctx.smart_scan_t or -1e9)<SMART_SCAN_S then return false end
     ctx.smart_scan_t=t
@@ -1120,20 +1255,123 @@ smart_dispatch=function(ctx,t,idle)
     -- GameMechanics can change report/evidence scoring rows independently
     -- of physical actor state. Do not suppress actual unresolved objects just
     -- because a global score count says 0 remaining.
-    target=closest_target(ctx,origin,ctx.smart_people,t)
-    if not target then
-        target=closest_target(ctx,origin,ctx.smart_evidence,t)
+    if split_roles() then
+        -- Red is the clearing element, never sent roaming for random evidence.
+        target=closest_room(ctx,origin,t)
+        if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
+            target=probe_nearby(ctx,origin,t)
+        end
+    else
+        -- Safe legacy GOLD fallback when team enum reflection is unavailable.
+        target=closest_target(ctx,origin,ctx.smart_people,t)
+        if not target then target=closest_target(ctx,origin,ctx.smart_evidence,t) end
+        if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
+            target=probe_nearby(ctx,origin,t)
+        end
+        if not target then target=closest_room(ctx,origin,t) end
     end
-    if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
-        target=probe_nearby(ctx,origin,t)
-    end
-    if not target then target=closest_room(ctx,origin,t) end
-    if target then return issue_task(ctx,target,t,score) end
+    if target then return issue_task(ctx,target,t,score,team_sweep(),"smart_task") end
     if not ctx.smart_no_target_logged or t-ctx.smart_no_target_logged>SMART_LOG_EVERY_S then
         ctx.smart_no_target_logged=t
         smartlog("no safe nearby task; hold. Glow-marked/visited doors and failed targets are excluded")
     end
     return false
+end
+
+-- ---------------------------------------------------------------- BLUE escort / aftermath element
+-- One team follows and covers the player, only working on safe, local people
+-- and evidence. The game owns combat, ROE, arrests and actual interactions.
+-- A team-level SearchAndSecure may temporarily use both BLUE operators;
+-- this script does not promise a continuously firing individual bodyguard.
+local function is_guard_clearly_busy(ctx,t)
+    if not ctx.last_act then return false end
+    -- Use a short grace for any recently started tactical activity; do not
+    -- interrupt arrest, report, evidence work, firing, breach or other tactics.
+    return t-(ctx.smart_last_meaningful_activity or -1e9)<SMART_ACTIVITY_GRACE_S
+end
+local function guard_rejoin(ctx,t)
+    if role_blocked(ctx,"blue") or not split_roles() then return false end
+    if ctx.guard_task then return false end
+    if is_guard_clearly_busy(ctx,t) then return false end
+    if t-(ctx.guard_last_order or -1e9)<GUARD_REISSUE_S then return false end
+    local player_pos=loc(ctx.pc.Pawn)
+    if not player_pos then return false end
+    local blue=team_guard()
+    if not blue then return false end
+    -- Fall-In is the game's natural cover behaviour; do not fabricate a leader.
+    local nearby=0
+    for _,sw in ipairs(ctx.swats or {}) do
+        local p=loc(sw.pawn)
+        if p and dist(p,player_pos)<=GUARD_REJOIN_RADIUS then nearby=nearby+1 end
+    end
+    -- If two officers already occupy the captain's vicinity, avoid issuing
+    -- needless follow orders that may break their cover/engagement behaviour.
+    if ctx.guard_last_order and nearby>=2 then return false end
+    local ok,err=false,nil
+    for _,method in ipairs({"GiveFallInCommand","GiveFallinCommand"}) do
+        ok,err=own_order(function()
+            local fn=ctx.mgr[method]
+            if not fn then error("native fall-in unavailable") end
+            fn(ctx.mgr,blue,0)
+        end)
+        if ok then break end
+    end
+    if not ok then
+        ok,err=own_order(function() ctx.mgr:GiveMoveCommand(blue,player_pos) end)
+    end
+    ctx.guard_last_order=t
+    if ok then
+        smartlog("[BLUE] escort/rejoin ordered using game command; teammate AI remains in charge of cover")
+    else
+        smartlog("[BLUE] rejoin unavailable: "..tostring(err))
+    end
+    return ok
+end
+local function guard_dispatch(ctx,t)
+    if not enabled or not split_roles() or role_blocked(ctx,"blue") then return false end
+    if not ctx or not ctx.auto_on or ctx.phase~="auto" then return false end
+    if t-(ctx.guard_last_scan or -1e9)<GUARD_SCAN_S then return false end
+    ctx.guard_last_scan=t
+    ctx.smart_attempts=ctx.smart_attempts or {}
+    ctx.smart_visited=ctx.smart_visited or {}
+    local player_pos=loc(ctx.pc.Pawn)
+    if not player_pos then return false end
+    -- Keep captain as priority even while processing evidence: do not
+    -- send BLUE far across the level just to satisfy global score counts.
+    local score=score_snapshot(ctx)
+    scan_world(ctx,t)
+    if current_task_result(ctx,t,score,"guard_task") then return false end
+    if is_guard_clearly_busy(ctx,t) then return false end
+    if t-(ctx.guard_last_task or -1e9)<GUARD_TASK_COOLDOWN_S then return false end
+    local function safe_local(list)
+        local best,d0=nil,nil
+        for _,item in ipairs(list or {}) do
+            local d=dist(player_pos,item.pos)
+            local claimed=ctx.smart_task and ctx.smart_task.id==item.id
+            if not claimed and d<=GUARD_TASK_RADIUS
+                and math.abs(item.pos.Z-player_pos.Z)<=SMART_FLOOR_HEIGHT
+                and attempts_ok(ctx,item.id,t) then
+                if not d0 or d<d0 then best,d0=item,d end
+            end
+        end
+        return best
+    end
+    local item=safe_local(ctx.smart_people) or safe_local(ctx.smart_evidence)
+    if item then
+        -- Explicitly favour maintaining escort proximity over remote tasks.
+        local ok=issue_task(ctx,item,t,score,team_guard(),"guard_task")
+        if ok then ctx.guard_last_task=t end
+        return ok
+    end
+    return guard_rejoin(ctx,t)
+end
+local function guard_watch(s,ctx)
+    if s~=session or ctx~=current or not validate(ctx) then return end
+    if enabled and split_roles() and not role_blocked(ctx,"blue") then
+        local t=now()
+        if ctx.auto_on then guard_dispatch(ctx,t) else guard_rejoin(ctx,t) end
+    end
+    after(3000,function() guard_watch(s,ctx) end)
 end
 
 -- runs the WHOLE time the autopilot is on: if nobody moves and nobody starts any activity for STALL_S,
@@ -1146,6 +1384,7 @@ function watch_stall(s, ctx, token)
     -- Planner owns order pacing; it can issue a safe task before the squad
     -- becomes fully stuck. Active native tasks have their own timeout/grace.
     local sent=smart_dispatch(ctx,t,false)
+    if split_roles() then guard_dispatch(ctx,t) end
     if not sn then
         ctx.stall_snap={t=t,pos=snapshot(ctx)}
     elseif t-sn.t>=STALL_S then
@@ -1180,7 +1419,7 @@ local function watch_auto(s, ctx)
     if n >= FALLIN_THRESHOLD then ctx.fallin_streak = (ctx.fallin_streak or 0) + 1 else ctx.fallin_streak = 0 end
     if ctx.fallin_streak >= 2 then
         cancel_auto(ctx)
-        pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD, ctx.point) end)
+        own_order(function() ctx.mgr:GiveMoveCommand(team_sweep(), ctx.point) end)
         log("autopilot looping (FallIn) -> back to 'move to the door'")
         ctx.phase = "walk"
         ctx.ref_d, ctx.ref_t = mean_distance(ctx, ctx.point), now()
@@ -1198,7 +1437,7 @@ local function watch_auto(s, ctx)
         if moved == 0 and not active then
             ctx.cycles = (ctx.cycles or 0) + 1
             cancel_auto(ctx)
-            pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD, ctx.point) end)
+            own_order(function() ctx.mgr:GiveMoveCommand(team_sweep(), ctx.point) end)
             log("autopilot idle (nobody moves) -> back to 'move to the door' (cycle " .. ctx.cycles .. ")")
             ctx.phase = "walk"
             ctx.idle_snap, ctx.fallin_streak = nil, 0
@@ -1218,7 +1457,7 @@ function follow(s, ctx)
     if not validate(ctx) then log("mission over or state lost: follow-up stopped") return end
     if not name(ctx.pc.Pawn):find("^BasePlayer") then log("player dead: follow-up stopped") return end
 
-    if not enabled then   -- autopilot switched off by the player: keep the state, do nothing
+    if not enabled or role_blocked(ctx,"red") then -- captain overrides scripted RED entry until F8 reset
         after(TICK_MS, function() follow(s, ctx) end)
         return
     end
@@ -1292,7 +1531,7 @@ function follow(s, ctx)
                     return
                 end
                 log("entry stuck (last activity: " .. tostring(ctx.prog_name) .. ") -> move to the door, same scenario")
-                pcall(function() ctx.mgr:GiveMoveCommand(TEAM_SQUAD, ctx.point) end)
+                own_order(function() ctx.mgr:GiveMoveCommand(team_sweep(), ctx.point) end)
                 ctx.resume_t = now() + RESUME_S
             end
         end
@@ -1311,13 +1550,18 @@ local function toggle()
 
     if enabled then
         enabled = false
+        ctx.smart_task=nil; ctx.guard_task=nil
         if ctx.auto_on then
             cancel_auto(ctx)          -- the player is the squad leader again
             ctx.resume_auto = true
         end
-        notify("autopilot OFF - manual orders only")
+        notify("autopilot OFF - captain manual control",false)
     else
         enabled = true
+        ctx.manual_locks={}
+        ctx.manual_message=nil
+        ctx.guard_task=nil
+        ctx.guard_last_order=nil
         local t = now()
         if ctx.resume_auto then
             ctx.resume_auto = false
@@ -1331,7 +1575,7 @@ local function toggle()
             if ctx.resume_t then ctx.resume_t = t + RESUME_S end
             if ctx.rescue then ctx.rescue.t = t end
         end
-        notify("autopilot ON - Smart Commander issues native squad orders")
+        notify("autopilot ON - RED sweep / BLUE escort and aftermath",true)
     end
 end
 
@@ -1386,7 +1630,7 @@ local function watch_waiting()
                     -- Scope it to the initial scripted entry only. Never
                     -- force SearchAndSecure / report / arrest activities to
                     -- skip positioning while GameMechanics is tracking them.
-                    if not (enabled and current and current.phase=="entry") then
+                    if not (enabled and current and current.phase=="entry" and not role_blocked(current,"red")) then
                         waiting={}
                         return
                     end
@@ -1412,6 +1656,7 @@ end
 -- ---------------------------------------------------------------- mission start
 local function start_mission(s)
     if s ~= session then return end
+    discover_roles()
     local pc, mgr = player(), manager()
     local swats = swat_controllers()
 
@@ -1443,7 +1688,7 @@ local function start_mission(s)
             dx, dy = dx / n, dy / n    -- normal inside -> outside
             local point = { X = e.dl.X + dx * DOOR_DISTANCE, Y = e.dl.Y + dy * DOOR_DISTANCE, Z = e.dl.Z }
 
-            if pcall(function() mgr:GiveMoveCommand(TEAM_SQUAD, point) end) then
+            if own_order(function() mgr:GiveMoveCommand(team_sweep(), point) end) then
                 log(string.format("%d entry door(s) out of %d -> chosen: %s (%d SWAT)", #list, st.total, name(e.door), #swats))
                 local ctx = {
                     pc = pc, mgr = mgr, swats = swats, door = e.door, dl = e.dl, point = point,
@@ -1451,6 +1696,10 @@ local function start_mission(s)
                     phase = "walk", ref_d = 1e12, ref_t = now(), t0 = 0,
                 }
                 current = ctx
+                if split_roles() then
+                    log("[TEAM] RED clears/enters; BLUE follows captain and secures nearby people/evidence")
+                    after(1200,function() guard_watch(s,ctx) end)
+                end
                 -- first evaluation after 2 s: the order needs time to be taken into account
                 after(2000, function()
                     ctx.ref_d, ctx.ref_t = mean_distance(ctx, point), now()
@@ -1818,6 +2067,7 @@ end
 -- ---------------------------------------------------------------- init
 watch_activities()
 watch_waiting()
+monitor_captain_commands()
 dt_setup()
 
 local ok, err = pcall(function()
