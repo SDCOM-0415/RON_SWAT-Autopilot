@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.0-four-modes-captain-first"
+local MOD_VERSION = "1.5.1-researched-native-hud-overlay"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -238,164 +238,198 @@ local function monitor_captain_commands()
     log("[CAPTAIN] native order hooks registered="..registered.."; unhookable/modded commands may still require F8 manual mode")
 end
 
--- ---------------------------------------------------------------- subtitle-style F8 indicator
--- FSubtitleManager is a non-reflected native C++ class in this game build;
--- calling it as a UObject is not safe. A standalone, non-interactive UMG line
--- at the game's subtitle position is reliable when an active character HUD exists.
--- Fixes old overlay slot placement: CanvasPanel MUST use AddChildToCanvas,
--- anchors and alignment. The old AddChildToOverlay path might attach but not render.
+-- ---------------------------------------------------------------- F8 indicator on game-native HUD (research-driven)
+-- FSubtitleManager::QueueSubtitles is a native C++ API, NOT a reflected UObject
+-- call.  Public ReadyOrNot-MissionObjectiveCounter source verifies this game's
+-- W_HumanCharacter_HUD_V2_C.CanvasPanel_Root is a UOverlay and demonstrates
+-- attaching UMG widgets to it on the game thread.  This is deliberately a
+-- non-interactive native-HUD caption, not an injected dialogue subtitle cue.
+-- Reference: https://github.com/Nokama0/ReadyOrNot-MissionObjectiveCounter
 local HUD_STATUS_SECONDS = 3.6
-local HUD_NAME = "W_HumanCharacter_HUD_V2_C"
-local HUD_PREFIX = "SAP_Caption_"
-local hud_toast = { border=nil, text=nil, root=nil, hud=nil, serial=0, ready=false }
+local HUD_RETRY_MS = 250
+local HUD_MAX_RETRIES = 44  -- HUD binding may complete after UObject construction
+local HUD_NAME = 'W_HumanCharacter_HUD_V2_C'
+local HUD_PREFIX = 'SAP_Caption_'
+local hud_toast = { shell=nil, border=nil, text=nil, root=nil, hud=nil, serial=0 }
 local hud_name_counter = 0
 local hud_class_cache = {}
 local hud_pinned_names = {}
-local hud_last_warning = ""
+local hud_last_warning = ''
+
+local function hud_warn(msg)
+    if hud_last_warning == msg then return end
+    hud_last_warning=msg
+    log('[SUBTITLE] '..msg)
+end
 local function hud_class(part)
-    if hud_class_cache[part] then return hud_class_cache[part] end
-    local ok,v=pcall(StaticFindObject,"/Script/UMG."..part)
-    if ok and valid(v) then hud_class_cache[part]=v; return v end
+    local cls=hud_class_cache[part]
+    if cls and valid(cls) then return cls end
+    local ok,value=pcall(StaticFindObject,'/Script/UMG.'..part)
+    if ok and valid(value) then hud_class_cache[part]=value; return value end
     return nil
 end
-local function hud_construct(part,outer,identified)
+local function hud_make(part,owner,marked)
     local cls=hud_class(part)
     if not cls then return nil end
-    local ok,v
-    if identified then
+    local ok,result
+    if marked then
         hud_name_counter=hud_name_counter+1
-        local n=HUD_PREFIX..tostring(hud_name_counter)
-        hud_pinned_names[#hud_pinned_names+1]=n
-        ok,v=pcall(function() return StaticConstructObject(cls,outer,FName(n)) end)
+        local name=HUD_PREFIX..tostring(hud_name_counter)..'_'..tostring(math.floor(os.clock()*1000))
+        hud_pinned_names[#hud_pinned_names+1]=name
+        ok,result=pcall(function() return StaticConstructObject(cls,owner,FName(name)) end)
     else
-        ok,v=pcall(function() return StaticConstructObject(cls,outer) end)
+        ok,result=pcall(function() return StaticConstructObject(cls,owner) end)
     end
-    if ok and valid(v) then return v end
+    if ok and valid(result) then return result end
     return nil
 end
 local function hud_find()
-    local ok,list=pcall(FindAllOf,HUD_NAME)
-    if not ok or type(list)~="table" then return nil,nil end
-    local best,best_root,best_score=nil,nil,-1
-    for _,h in ipairs(list) do
-        if valid(h) then
-            local okname,n=pcall(function() return tostring(h:GetFullName()) end)
-            if okname and not n:find("Default__",1,true) then
-                local okroot,root=pcall(function() return h.CanvasPanel_Root end)
-                if okroot and valid(root) then
-                    local score=0
-                    local okviewport,v=pcall(function() return h:IsInViewport() end)
-                    if okviewport and v==true then score=score+2 end
-                    local okvis,vis=pcall(function() return h:GetVisibility() end)
-                    if okvis and tostring(vis)~="1" and tostring(vis)~="2" then score=score+1 end
-                    if score>best_score then best,best_root,best_score=h,root,score end
+    local ok,huds=pcall(FindAllOf,HUD_NAME)
+    if ok and huds then
+        local count=0
+        pcall(function() count=#huds end)
+        for i=1,count do
+            local h=huds[i]
+            if valid(h) then
+                local full=''
+                pcall(function() full=tostring(h:GetFullName()) end)
+                if not full:find('Default__',1,true) then
+                    local root=nil
+                    pcall(function() root=h.CanvasPanel_Root end)
+                    if valid(root) then return h,root end
                 end
             end
         end
     end
-    return best,best_root
-end
-local function hud_fail(reason)
-    if reason~=hud_last_warning then
-        hud_last_warning=reason
-        log("[SUBTITLE] unavailable: "..reason.." (F8 toggle remains functional)")
+    local okone,h=pcall(FindFirstOf,HUD_NAME)
+    if okone and valid(h) then
+        local full=''
+        pcall(function() full=tostring(h:GetFullName()) end)
+        if not full:find('Default__',1,true) then
+            local root=nil
+            pcall(function() root=h.CanvasPanel_Root end)
+            if valid(root) then return h,root end
+        end
     end
-    return false
+    return nil,nil
+end
+local function hud_cleanup_old(root)
+    -- Remove only old Autopilot widgets. Hot reload leaves old Lua-owned UMG
+    -- children in the live game's HUD; removing by name is safe for other mods.
+    pcall(function()
+        local n=root:GetChildrenCount()
+        if type(n)~='number' then return end
+        local stale={}
+        for i=0,n-1 do  -- Unreal UI GetChildAt is 0-indexed
+            local child=root:GetChildAt(i)
+            if valid(child) then
+                local nm=child:GetFName():ToString()
+                if type(nm)=='string' and nm:sub(1,#HUD_PREFIX)==HUD_PREFIX then
+                    stale[#stale+1]=child
+                end
+            end
+        end
+        for _,child in ipairs(stale) do pcall(function() root:RemoveChild(child) end) end
+    end)
 end
 local function hud_attach()
     local hud,root=hud_find()
-    if not valid(hud) or not valid(root) then return hud_fail("no active character HUD / CanvasPanel_Root") end
-    if valid(hud_toast.border) and valid(hud_toast.text)
-       and hud_toast.hud==hud and hud_toast.root==root then return true end
-    local border=hud_construct("Border",hud,true)
-    local label=hud_construct("TextBlock",hud,false)
-    if not valid(border) or not valid(label) then return hud_fail("unable to construct Border/TextBlock") end
-    -- Borrow native font to support the game's locale, including Chinese where possible.
+    if not valid(hud) or not valid(root) then return false,'character HUD or root not ready' end
+    if valid(hud_toast.shell) and valid(hud_toast.text)
+       and hud_toast.hud==hud and hud_toast.root==root then
+        return true
+    end
+    hud_cleanup_old(root)
+    local shell=hud_make('ScaleBox',hud,true)
+    local border=hud_make('Border',hud,false)
+    local caption=hud_make('TextBlock',hud,false)
+    if not (valid(shell) and valid(border) and valid(caption)) then
+        return false,'could not construct ScaleBox/Border/TextBlock'
+    end
     pcall(function()
-        local donor=hud.CommandTriggerKey_Text
-        if valid(donor) then label.Font=donor.Font end
+        local font=hud.CommandTriggerKey_Text
+        if valid(font) then caption.Font=font.Font end
     end)
-    pcall(function() label:SetJustification(1) end)
-    pcall(function() label:SetColorAndOpacity({SpecifiedColor={R=1,G=1,B=1,A=1},ColorUseRule=0}) end)
-    pcall(function() border:SetPadding({Left=20,Top=9,Right=20,Bottom=9}) end)
-    local okchild=pcall(function() border:AddChild(label) end)
-    if not okchild then return hud_fail("border cannot contain text") end
-    local ok,slot=pcall(function() return root:AddChildToCanvas(border) end)
-    local mode="canvas"
-    if not ok or not valid(slot) then
-        ok,slot=pcall(function() return root:AddChildToOverlay(border) end)
-        mode="overlay"
-    end
-    if not ok or not valid(slot) then return hud_fail("Canvas/Overlay attachment failed") end
-    local placed=false
-    if mode=="canvas" then
-        local a=pcall(function()
-            -- bottom-centre relative to viewport; no world-space dependence.
-            slot:SetAnchors({Minimum={X=0.5,Y=0.86},Maximum={X=0.5,Y=0.86}})
-            slot:SetAlignment({X=0.5,Y=0.5})
-            slot:SetPosition({X=0,Y=0})
-            slot:SetAutoSize(true)
-            slot:SetZOrder(500)
-        end)
-        placed=a
-    else
-        placed=pcall(function()
-            slot:SetHorizontalAlignment(2) -- HAlign_Center
-            slot:SetVerticalAlignment(3)   -- VAlign_Bottom
-            slot:SetPadding({Left=0,Top=0,Right=0,Bottom=105})
-        end)
-    end
-    if not placed and mode=="canvas" then
-        pcall(function() root:RemoveChild(border) end)
-        local ok2,slot2=pcall(function() return root:AddChildToOverlay(border) end)
-        if ok2 and valid(slot2) then
-            mode="overlay"
-            placed=pcall(function()
-                slot2:SetHorizontalAlignment(2)
-                slot2:SetVerticalAlignment(3)
-                slot2:SetPadding({Left=0,Top=0,Right=0,Bottom=105})
-            end)
-        end
-    end
+    pcall(function() caption:SetJustification(1) end)  -- ETextJustify::Center
+    pcall(function()
+        caption:SetColorAndOpacity({
+            SpecifiedColor={R=1.0,G=1.0,B=1.0,A=1.0}, ColorUseRule=0
+        })
+    end)
+    pcall(function() border:SetPadding({Left=18,Top=10,Right=18,Bottom=10}) end)
+    local ok1=pcall(function() border:AddChild(caption) end)
+    local ok2=pcall(function() shell:AddChild(border) end)
+    if not (ok1 and ok2) then return false,'could not assemble caption widget tree' end
+    pcall(function() shell.Stretch=7 end) -- ScaleBox user-specified scale
+    pcall(function() shell:SetUserSpecifiedScale(1.0) end)
+    -- The current game HUD's CanvasPanel_Root is actually a UOverlay.
+    local okSlot,slot=pcall(function() return root:AddChildToOverlay(shell) end)
+    if not okSlot or not valid(slot) then return false,'AddChildToOverlay failed' end
+    local placed=pcall(function()
+        slot:SetHorizontalAlignment(2) -- center
+        slot:SetVerticalAlignment(3)   -- bottom
+        slot:SetPadding({Left=12,Top=0,Right=12,Bottom=110})
+    end)
     if not placed then
-        pcall(function() root:RemoveChild(border) end)
-        return hud_fail("attached but slot could not be positioned ("..mode..")")
+        pcall(function() root:RemoveChild(shell) end)
+        return false,'overlay slot alignment/padding failed'
     end
-    pcall(function() border:SetVisibility(1) end)
-    hud_toast.border,hud_toast.text,hud_toast.hud,hud_toast.root=border,label,hud,root
-    hud_last_warning=""
-    log("[SUBTITLE] attached to active HUD: layout="..mode.." bottom-centre, not native dialogue subtitles")
+    pcall(function() shell:SetVisibility(1) end)  -- collapsed until toggled
+    hud_toast.shell,hud_toast.border,hud_toast.text=shell,border,caption
+    hud_toast.hud,hud_toast.root=hud,root
+    hud_last_warning=''
+    log('[SUBTITLE] ready: native game HUD Overlay caption, bottom-centre (separate from dialogue subtitles)')
     return true
 end
 local function hud_show_caption(text,mode_number)
     hud_toast.serial=hud_toast.serial+1
     local serial=hud_toast.serial
-    if not hud_attach() then return end
     local palette={
-        {R=.045,G=.19,B=.13,A=.92}, -- 1 default: green
-        {R=.04,G=.14,B=.32,A=.92}, -- 2 captain-first auto: blue
-        {R=.36,G=.20,B=.03,A=.92}, -- 3 full auto: amber
-        {R=.26,G=.08,B=.08,A=.92}, -- 4 off: red
+        {R=.045,G=.19,B=.13,A=.90},
+        {R=.04,G=.14,B=.32,A=.90},
+        {R=.36,G=.20,B=.03,A=.90},
+        {R=.26,G=.08,B=.08,A=.90},
     }
-    local bg=palette[mode_number] or palette[MODE_OFF]
-    local tint_ok=pcall(function() hud_toast.border:SetBrushColor(bg) end)
-    if not tint_ok then pcall(function()
-        hud_toast.border:SetBrushColor(FLinearColor(bg.R,bg.G,bg.B,bg.A))
-    end) end
-    local ok,e=pcall(function()
-        hud_toast.text:SetText(FText(text))
-        hud_toast.border:SetVisibility(3) -- non interactive
-    end)
-    if not ok then return hud_fail("caption update failed: "..tostring(e)) end
-    log("[SUBTITLE] mode="..tostring(mode_number).." caption requested: "..text)
-    ExecuteWithDelay(math.floor(HUD_STATUS_SECONDS*1000),function()
-        ExecuteInGameThread(function()
-            if serial~=hud_toast.serial then return end
-            if valid(hud_toast.border) then
-                pcall(function() hud_toast.border:SetVisibility(1) end)
-            end
+    local function apply_caption()
+        local bg=palette[mode_number] or palette[4]
+        local painted=pcall(function() hud_toast.border:SetBrushColor(bg) end)
+        if not painted then
+            pcall(function() hud_toast.border:SetBrushColor(FLinearColor(bg.R,bg.G,bg.B,bg.A)) end)
+        end
+        local ok,msg=pcall(function()
+            hud_toast.text:SetText(FText(text))
+            hud_toast.shell:SetVisibility(3) -- hit-test invisible
         end)
-    end)
+        if not ok then hud_warn('caption update failed: '..tostring(msg)); return false end
+        log('[SUBTITLE] visible mode '..tostring(mode_number)..' via in-game HUD overlay')
+        -- Schedule delay off the game thread, but touch widgets only when
+        -- marshalled back to the game thread. Sequence aborts old timers.
+        ExecuteWithDelay(math.floor(HUD_STATUS_SECONDS*1000),function()
+            ExecuteInGameThread(function()
+                if serial~=hud_toast.serial then return end
+                if valid(hud_toast.shell) then
+                    pcall(function() hud_toast.shell:SetVisibility(1) end)
+                end
+            end)
+        end)
+        return true
+    end
+    local function attempt(n)
+        if serial~=hud_toast.serial then return end
+        local ok,ready,reason=pcall(hud_attach)
+        if ok and ready then apply_caption(); return end
+        if n>=HUD_MAX_RETRIES then
+            hud_warn('unavailable after HUD retry: '..tostring(reason or ready)..' (F8 mode still changes)')
+            return
+        end
+        ExecuteWithDelay(HUD_RETRY_MS,function()
+            ExecuteInGameThread(function()
+                local valid_call,err=pcall(attempt,n+1)
+                if not valid_call then hud_warn('HUD retry failed: '..tostring(err)) end
+            end)
+        end)
+    end
+    attempt(1)
 end
 local MODE_LABELS={
     [MODE_DEFAULT]="模式 1/4 · 默认分工 | 红队清房，蓝队掩护队长、处理附近人物和证物",
