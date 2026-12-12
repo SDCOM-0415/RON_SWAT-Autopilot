@@ -19,8 +19,8 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.3-smart-commander-damage-tracker"
-local MOD_AUTHOR = "CostMillion (unofficial Smart Commander modification)"
+local MOD_VERSION = "1.3.1-game-mechanics-compat"
+local MOD_AUTHOR = "CostMillion (unofficial Smart Commander + GameMechanics compatibility patch)"
 
 -- ---------------------------------------------------------------- settings
 local DEBUG = true                  -- true: print detailed logs in the UE4SS console
@@ -68,7 +68,8 @@ local SMART_FLOOR_HEIGHT = 230      -- don't mark a different floor as cleared
 local SMART_MAX_ATTEMPTS = 2       -- per door/evidence, prevents repeat loops
 local SMART_DEBUG = true           -- readable [SMART] entries in UE4SS.log
 local SMART_TARGET_SCAN_S = 12     -- cache expensive object discovery
-local SMART_KEEP_PLAYER_LEADER = true -- prefer native commands with the player as leader; false = legacy AI takeover
+-- GameMechanics compatibility: the AI-retaliation controller can inspect/modify team hostility.
+-- Always preserve the squad leader as-is; legacy fake-friendly-killed takeover is removed.
 local SMART_PROBE_RANGE = 900       -- search/secure around SWAT if score says there are unresolved items
 local SMART_ARRIVAL_RANGE = 600     -- physical visit heuristic, NOT proof of room cleared
 local SMART_START_GRACE_S = 4       -- let the initial entry activity settle
@@ -478,33 +479,13 @@ end
 local watch_stall   -- forward declaration
 local smart_dispatch -- defined below, game thread only
 
--- The player remains the squad leader in SMART_KEEP_PLAYER_LEADER mode so
--- explicit native squad commands remain routable; legacy takeover is optional.
+-- GameMechanics compatibility: never manufacture a friendly-death event or
+-- rewrite SquadLeader/bSquadLeader. RON_GameMechanics' dedicated
+-- BP_NoTurnTraitor_Controller uses team/hostility state and must own it.
 local function start_auto(ctx)
-    local pawn = ctx.pc.Pawn
-    if ctx.leader_before == nil then   -- remember the original leader so the autopilot can be cancelled
-        pcall(function()
-            local l = ctx.mgr.SquadLeader
-            ctx.leader_before = valid(l) and l or false
-            ctx.is_leader_before = ctx.pc.PlayerState.bSquadLeader
-        end)
-        if ctx.leader_before == nil then ctx.leader_before = false end
-    end
-    if SMART_KEEP_PLAYER_LEADER then
-        -- The source-verified AI-led SWAT bug makes long Move/Search commands
-        -- frequently fail. Keep the original human leader for actual SWAT orders.
-        -- We also do NOT fake an ally death (avoids a potential gameplay-hooks conflict).
-        log("[SMART] native-command mode: player retains squad leadership; no fake friendly death")
-    else
-        -- Legacy CostMillion-style AI takeover; optional for comparison only.
-        pcall(function()
-            ctx.mgr.SquadLeader = ctx.swats[1].pawn
-            ctx.pc.PlayerState.bSquadLeader = false
-        end)
-        for _, s in ipairs(ctx.swats) do
-            pcall(function() s.ctl:OnKnownFriendlyKilled(pawn, pawn) end)
-        end
-    end
+    -- There is NO leadership takeover in Smart Commander mode. Other gameplay
+    -- mods may change these fields during a mission; leave them untouched.
+    log("[COMPAT] native-command mode: no fake friendly death / no leader writes")
     ctx.auto_on = true
     ctx.phase = "auto"
     ctx.auto_t = now()
@@ -512,26 +493,18 @@ local function start_auto(ctx)
     dump_swats(ctx, "autopilot start")
     after(10000, function() if valid(ctx.pc) and validate(ctx) then dump_swats(ctx, "autopilot +10s") end end)
     ctx.fallin_n, ctx.fallin_streak = 0, 0
-    ctx.stall_token = (ctx.stall_token or 0) + 1      -- cancels any older stall watchdog
+    ctx.stall_token = (ctx.stall_token or 0) + 1
     ctx.stall_snap = nil
     local s, tk = session, ctx.stall_token
     after(TICK_MS, function() watch_stall(s, ctx, tk) end)
     log("autopilot started (" .. #ctx.swats .. " SWAT)")
 end
 
--- gives command back to the player
+-- The original v1.3 reset squad leadership on F8 even when it had never
+-- taken it. This could override the game's state or another mod's changes.
 local function cancel_auto(ctx)
     ctx.auto_on = false
-    pcall(function()
-        if valid(ctx.leader_before) then
-            ctx.mgr.SquadLeader = ctx.leader_before
-        else
-            ctx.mgr.SquadLeader = nil          -- originally nobody: do NOT leave a SWAT as leader
-        end
-    end)
-    pcall(function()
-        if ctx.is_leader_before ~= nil then ctx.pc.PlayerState.bSquadLeader = ctx.is_leader_before end
-    end)
+    log("[COMPAT] autopilot stopped; team/hostility state left unchanged")
 end
 
 -- ---------------------------------------------------------------- rescue: door open but SWATs outside
@@ -816,6 +789,7 @@ end
 
 local function attempts_ok(ctx,id,t)
     local a=ctx.smart_attempts[id]
+    if ctx.smart_resolved and ctx.smart_resolved[id] then return false end
     return not a or (a.n<SMART_MAX_ATTEMPTS and t-a.t>=SMART_TASK_S)
 end
 
@@ -904,7 +878,7 @@ local function issue_task(ctx,item,t,score)
         smartlog("command ERROR: "..item.kind.." "..tostring(err))
         return false
     end
-    ctx.smart_task={kind=item.kind,id=item.id,t=t,pos=item.pos,far=item.far,
+    ctx.smart_task={kind=item.kind,id=item.id,obj=item.obj,t=t,pos=item.pos,far=item.far,
                     ec=score.ec,rc=score.rc, label=item.label}
     ctx.smart_no_target_logged=nil
     smartlog(string.format("dispatched %s via %s -> %s (reports %s/%s; evidence %s/%s); not confirmed complete",
@@ -916,6 +890,23 @@ end
 local function current_task_result(ctx,t,score)
     local task=ctx.smart_task
     if not task then return false end
+    -- A component/object transition is stronger evidence for this SPECIFIC
+    -- target than a global scoring count, which GameMechanics may reshape.
+    if task.kind=="report" and known_flag(task.obj,
+        {"bHasBeenReported","bIsReported","bReported","bWasReported"})==true then
+        ctx.smart_resolved=ctx.smart_resolved or {}
+        ctx.smart_resolved[task.id]=true
+        smartlog("[COMPAT] actor reports confirmed state: "..tostring(task.label))
+        ctx.smart_task=nil
+        return false
+    end
+    if task.kind=="evidence" and valid(task.obj) and evidence_is_done(nil,task.obj) then
+        ctx.smart_resolved=ctx.smart_resolved or {}
+        ctx.smart_resolved[task.id]=true
+        smartlog("[COMPAT] evidence actor shows collected state: "..tostring(task.label))
+        ctx.smart_task=nil
+        return false
+    end
     local report_change=score.rc and task.rc and score.rc>task.rc
     local evidence_change=score.ec and task.ec and score.ec>task.ec
     if report_change or evidence_change then
@@ -973,8 +964,11 @@ smart_dispatch=function(ctx,t,idle)
     local target
     -- priority: SAFE report candidates -> outstanding evidence -> local sweep
     -- -> unexplored room. Never order an officer toward a known active armed suspect.
-    if score.rp==nil or score.rp>0 then target=closest_target(ctx,origin,ctx.smart_people,t) end
-    if not target and (score.ep==nil or score.ep>0) then
+    -- GameMechanics can change report/evidence scoring rows independently
+    -- of physical actor state. Do not suppress actual unresolved objects just
+    -- because a global score count says 0 remaining.
+    target=closest_target(ctx,origin,ctx.smart_people,t)
+    if not target then
         target=closest_target(ctx,origin,ctx.smart_evidence,t)
     end
     if not target and (score.ep and score.ep>0 or score.rp and score.rp>0) then
@@ -1235,6 +1229,14 @@ local function watch_waiting()
         RegisterHook("/Script/ReadyOrNot.TeamBaseActivity:HasTeamReachedPosition", function() end,
             function(self, tol, ret)
                 local good = pcall(function()
+                    -- This posthook returns an overridden Boolean to UE4SS.
+                    -- Scope it to the initial scripted entry only. Never
+                    -- force SearchAndSecure / report / arrest activities to
+                    -- skip positioning while GameMechanics is tracking them.
+                    if not (enabled and current and current.phase=="entry") then
+                        waiting={}
+                        return
+                    end
                     calls = calls + 1
                     local key = name(self:get())
                     if ret:get() == true then waiting[key] = nil return end
