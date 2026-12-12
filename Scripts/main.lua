@@ -21,7 +21,7 @@ local MOD_VERSION = "1.0"
 local MOD_AUTHOR = "CostMillion"
 
 -- ---------------------------------------------------------------- settings
-local DEBUG = false                 -- true: print detailed logs in the UE4SS console
+local DEBUG = true                  -- true: print detailed logs in the UE4SS console
 local TOGGLE_KEY = "F8"             -- key that switches the autopilot off / on (any key name: "F9", "K", "L"...)
 
 local TEAM_SQUAD = 5                -- ETeamType::TT_SQUAD
