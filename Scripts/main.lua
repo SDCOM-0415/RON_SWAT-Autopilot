@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.7 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.8 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.7-resilient-objective-first"
+local MOD_VERSION = "1.5.8-safe-damage-escort-protection"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -1955,6 +1955,134 @@ local function guard_rejoin(ctx,t)
     end
     return ok
 end
+-- BLUE priority zero: immediately defend the captain when damage is observed.
+-- We NEVER call character Kill(), set health, or issue a fabricated fire order.
+-- SWATManager has CoverArea/FallIn but no verified force-attack interface;
+-- combat and surrender recognition are the responsibility of native AI ROE.
+SWAT_AUTOPILOT_158_GUARD = { CHECK_S=3, HOLD_S=14, REISSUE_S=8, LOOK_RADIUS=2600, COVER_OFFSET=380 }
+function SWAT_AUTOPILOT_158_GUARD.blue_recent_damage(ctx,t)
+    local pawn=valid(ctx.pc) and ctx.pc.Pawn or nil
+    if not valid(pawn) then return false end
+    local hit=false
+    local ok,v=pcall(function() return pawn:HasRecentlyTakenDamage(3.5) end)
+    if ok and v==true then hit=true end
+    local hp_ok,hp=pcall(function() return pawn:GetCurrentHealth() end)
+    if hp_ok and type(hp)=='number' and hp>=0 then
+        if ctx.blue_guard_hp and hp<ctx.blue_guard_hp-0.5 then hit=true end
+        ctx.blue_guard_hp=hp
+    end
+    if hit then ctx.blue_last_damage_t=t end
+    return hit
+end
+
+function SWAT_AUTOPILOT_158_GUARD.blue_suspect_still_threatening(o)
+    if not valid(o) then return false end
+    local ok,is_suspect=pcall(function() return o:IsSuspect() end)
+    if not ok or is_suspect~=true then return false end
+    local surrender_ok,surrender_anim=pcall(function() return o:GetIsSurrenderAnimPlaying() end)
+    if surrender_ok and surrender_anim==true then return false end
+    -- Fail closed. We must never direct a combat response at somebody whose
+    -- surrender / arrest state cannot be established from native data.
+    for _,fn in ipairs({'IsSurrendered','IsArrested','IsIncapacitated','IsDeadOrUnconscious'}) do
+        local worked,flag=pcall(function() return o[fn](o) end)
+        if not worked or type(flag)~='boolean' or flag then return false end
+    end
+    return true
+end
+
+function SWAT_AUTOPILOT_158_GUARD.blue_find_attacker_tracking_captain(ctx,player_pos)
+    -- Narrow, read-only search. A suspect tracking the captain is a possible
+    -- threat, but NOT proof that they fired the bullet. Never label them killer.
+    local pawn=ctx.pc.Pawn
+    local player_id=object_id(pawn)
+    if not player_id then return nil end
+    local seen,n={},0
+    for _,cls in ipairs({'SuspectCharacter','CyberneticsSuspect_V2_C'}) do
+        local ok,actors=pcall(FindAllOf,cls)
+        if ok and type(actors)=='table' then
+            for _,suspect in ipairs(actors) do
+                n=n+1
+                if n>64 then return nil end
+                if valid(suspect) then
+                    local id=object_id(suspect)
+                    if id and not seen[id] then
+                        seen[id]=true
+                        local p=loc(suspect)
+                        if p and dist(p,player_pos)<=SWAT_AUTOPILOT_158_GUARD.LOOK_RADIUS
+                           and SWAT_AUTOPILOT_158_GUARD.blue_suspect_still_threatening(suspect) then
+                            local okctl,c=pcall(function() return suspect:GetController() end)
+                            if okctl and valid(c) then
+                                local oktc,tc=pcall(function() return c.TargetingComponent end)
+                                if oktc and valid(tc) then
+                                    local oktarget,target=pcall(function() return tc:GetTrackedTarget() end)
+                                    if oktarget and valid(target) and object_id(target)==player_id then
+                                        return {label=name(suspect),pos=p,id=id}
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function SWAT_AUTOPILOT_158_GUARD.blue_protect_captain(ctx,t)
+    if not (enabled and mode==MODE_DEFAULT and split_roles() and ctx.auto_on
+        and ctx.phase=='auto' and valid(ctx.pc) and valid(ctx.pc.Pawn) and valid(ctx.mgr)) then return false end
+    if t-(ctx.blue_guard_scan_t or -1e9)<SWAT_AUTOPILOT_158_GUARD.CHECK_S then
+        return (ctx.blue_protect_until or -1e9)>t
+    end
+    ctx.blue_guard_scan_t=t
+    local hit=SWAT_AUTOPILOT_158_GUARD.blue_recent_damage(ctx,t)
+    if hit then
+        ctx.blue_protect_until=t+SWAT_AUTOPILOT_158_GUARD.HOLD_S
+        ctx.guard_task=nil -- protection takes precedence over evidence/search
+        ctx.manual_locks=ctx.manual_locks or {}
+        if ctx.manual_locks.blue or ctx.blue_manual then
+            ctx.manual_locks.blue=nil; ctx.blue_manual=nil
+            log('[BLUE][PROTECT] captain under fire; interrupting BLUE manual command')
+        end
+        if t-(ctx.blue_protect_last_order or -1e9)>=SWAT_AUTOPILOT_158_GUARD.REISSUE_S then
+            local player_pos=loc(ctx.pc.Pawn)
+            if player_pos then
+                local attacker=SWAT_AUTOPILOT_158_GUARD.blue_find_attacker_tracking_captain(ctx,player_pos)
+                local coverpos=player_pos
+                if attacker and attacker.pos then
+                    -- Keep BLUE close to the captain rather than chase a distant suspect.
+                    local d=dist(player_pos,attacker.pos)
+                    if d>1 then
+                        local k=math.min(SWAT_AUTOPILOT_158_GUARD.COVER_OFFSET,d*0.45)/d
+                        coverpos={X=player_pos.X+(attacker.pos.X-player_pos.X)*k,
+                            Y=player_pos.Y+(attacker.pos.Y-player_pos.Y)*k,
+                            Z=player_pos.Z}
+                    end
+                end
+                local ok,err=own_order(function()
+                    ctx.mgr:GiveCoverAreaCommand(team_guard(),coverpos)
+                end)
+                ctx.blue_protect_last_order=t
+                ctx.guard_last_order=t
+                if ok then
+                    log('[BLUE][PROTECT] captain hit; BLUE covering captain'
+                        ..(attacker and ('; suspect tracking captain='..attacker.label) or '; attacker not confirmed')
+                        ..'; native AI owns surrender/engagement ROE')
+                else
+                    log('[BLUE][PROTECT][WARN] native cover command failed: '..tostring(err))
+                end
+            end
+        end
+    elseif ctx.blue_protect_until and t>=ctx.blue_protect_until then
+        ctx.blue_protect_until=nil
+        ctx.guard_last_order=nil -- allow immediate fall-in after protection
+        ctx.guard_last_scan=nil
+        log('[BLUE][PROTECT] threat grace ended; BLUE resumes captain escort then nearby objectives')
+    end
+    return (ctx.blue_protect_until or -1e9)>t
+end
+
 local function guard_dispatch(ctx,t)
     if not enabled or not split_roles() or role_blocked(ctx,"blue") then return false end
     if not ctx or not ctx.auto_on or ctx.phase~="auto" then return false end
@@ -2008,7 +2136,13 @@ local function guard_watch(s,ctx)
             arm_red_dispatch(ctx,'BLUE watchdog')
         end
     end
-    if enabled and split_roles() then
+    local protecting=false
+    if enabled and mode==MODE_DEFAULT and split_roles() then
+        local t=now()
+        local ok,err=xpcall(function() protecting=SWAT_AUTOPILOT_158_GUARD.blue_protect_captain(ctx,t) end,debug.traceback)
+        if not ok then log('[SCHED][BLUE_PROTECT_ERROR] '..tostring(err)) end
+    end
+    if enabled and split_roles() and not protecting then
         local t=now()
         local ok,err=xpcall(function()
             if mode==MODE_DEFAULT then SWAT_AUTOPILOT_156_CAPTAIN.blue_manual_watch(ctx,t)
@@ -2016,7 +2150,7 @@ local function guard_watch(s,ctx)
         end,debug.traceback)
         if not ok then log('[SCHED][BLUE_LOCK_ERROR] '..tostring(err)) end
     end
-    if enabled and split_roles() and not role_blocked(ctx,"blue") then
+    if enabled and split_roles() and not protecting and not role_blocked(ctx,"blue") then
         local t=now()
         local ok,err=xpcall(function()
             if mode==MODE_DEFAULT then
@@ -2506,48 +2640,44 @@ local function dt_log(msg)
     print("[DamageTracker] " .. msg .. "\n")
 end
 
-local function dt_unwrap(param)
+-- UE4SS RemoteParam:get() applies ONLY to parameters received from
+-- RegisterHook. Direct UObject properties and UFunction return values are
+-- ALREADY Lua values/UObject wrappers. Calling :get() on them can crash C++.
+local function dt_hook_arg(param)
     if param == nil then return nil end
     local ok, value = pcall(function() return param:get() end)
-    if ok then return value end
-    return param
+    return ok and value or nil
 end
-
 local function dt_object(param)
-    local o = dt_unwrap(param)
+    local o = dt_hook_arg(param) -- only used by optional native damage hooks
     return valid(o) and o or nil
 end
-
 local function dt_full_name(o)
     if not valid(o) then return "unknown" end
     local ok, value = pcall(function() return tostring(o:GetFullName()) end)
     if ok and value ~= "" then return value end
     return "unknown"
 end
-
 local function dt_short(o)
     if not valid(o) then return "unknown" end
     return name(o)
 end
-
-local function dt_number(param)
-    local v = dt_unwrap(param)
-    local ok, num = pcall(function() return tonumber(v) end)
+local function dt_number(value)
+    -- Direct Lua numeric value, never attempt RemoteParam:get().
+    local ok, num = pcall(function() return tonumber(value) end)
     if ok and num and num == num and math.abs(num) < 1e12 then return num end
     return nil
 end
-
 local function dt_member(o, member)
     if not valid(o) then return nil end
     local ok, value = pcall(function() return o[member] end)
-    if ok then return dt_unwrap(value) end
+    if ok then return value end -- UObject properties are NOT RemoteParam
     return nil
 end
-
 local function dt_invoke(o, fn)
     if not valid(o) then return nil end
     local ok, value = pcall(function() return o[fn](o) end)
-    if ok then return dt_unwrap(value) end
+    if ok then return value end -- function returns are NOT RemoteParam
     return nil
 end
 
@@ -2608,45 +2738,12 @@ local function dt_identity(instigator, causer)
     return pawn, origin, category
 end
 
-local function dt_check_game_source(pawn)
-    if not valid(pawn) then return end
-    -- Public Ready or Not reverse-engineering notes identify these two
-    -- ReadyOrNotCharacter properties as populated by the damage instigator.
-    -- They are stronger evidence than proximity or a recent damage event.
-    for _,field in ipairs({"KilledBy","IncapacitatedBy"}) do
-        local source=dt_member(pawn,field)
-        if valid(source) then
-            local id=dt_full_name(source)
-            if id~="unknown" and not id:find("Default__",1,true)
-                and dt.game_source_seen[field]~=id then
-                dt.game_source_seen[field]=id
-                local attacker=dt_resolve_controller_pawn(source)
-                if not valid(attacker) then
-                    local label=dt_short(source):lower()
-                    if label:find("suspect",1,true) or label:find("swat",1,true)
-                        or label:find("civilian",1,true) or label:find("player",1,true) then
-                        attacker=source
-                    end
-                end
-                local attacker_name=dt_short(attacker)
-                local classification="unknown"
-                if valid(attacker) then
-                    local low=attacker_name:lower()
-                    if low:find("swat",1,true) then classification="SWAT teammate"
-                    elseif low:find("suspect",1,true) then classification="suspect"
-                    elseif low:find("civilian",1,true) then classification="civilian"
-                    elseif low:find("player",1,true) then classification="player"
-                    else classification="unclassified actor" end
-                end
-                local record={source=id, actor=attacker_name,category=classification}
-                if field=="KilledBy" then dt.game_killer=record
-                else dt.game_incapacitated=record end
-                dt_log("GAME_"..string.upper(field).." source="..id
-                    .." source_pawn="..attacker_name.." category="..classification
-                    .." (read from game property, stronger than last-hit inference)")
-            end
-        end
-    end
+-- Disabled: KilledBy/IncapacitatedBy can contain stale UObject references,
+-- and UE4SS IsValid()/get() itself may dereference invalid C++ memory.
+-- Game attribution requires a properly validated event-based native interface,
+-- not a 700ms property poll. HP-only telemetry remains available.
+local function dt_check_game_source(_pawn)
+    return nil
 end
 
 local function dt_read_hp(pawn)
@@ -2699,7 +2796,7 @@ local function dt_on_damage(kind, victim, damage, dtype, instigator, causer)
     if not DT_ON then return end
     local o=dt_object(victim)
     if not dt_is_local_victim(o) then return end
-    local amount=dt_number(damage)
+    local amount=dt_number(dt_hook_arg(damage))
     if amount and amount <= 0 then return end
     local inst=dt_object(instigator)
     local cause=dt_object(causer)
@@ -2735,7 +2832,7 @@ local function dt_on_damage(kind, victim, damage, dtype, instigator, causer)
         if dt_full_name(pc.Pawn)~=dt.player_id then return end
         -- The game's KilledBy field may be assigned after the pre-damage
         -- callback; checking shortly afterwards can catch that transition.
-        dt_check_game_source(pc.Pawn)
+        -- No potentially stale attribution UObject dereference here.
         local hp_after=dt_read_hp(pc.Pawn)
         if hp_after and (hit.hp_before==nil or math.abs(hp_after-hit.hp_before)>0.01) then
             dt_log("POST_HIT_HP before="..(hit.hp_before and string.format("%.1f",hit.hp_before) or "unknown")
@@ -2769,7 +2866,6 @@ local function dt_poll()
         end
         dt.player_id=pid
         dt.player_ref=pc.Pawn
-        dt_check_game_source(pc.Pawn)
         local hp,reader=dt_read_hp(pc.Pawn)
         if hp~=nil then
             if reader~=dt.hp_reader then
@@ -2798,7 +2894,6 @@ local function dt_poll()
     else
         -- Character may have been unpossessed after incapacitation/death.
         -- Inspect the cached player pawn only while the UObject remains valid.
-        if valid(dt.player_ref) then dt_check_game_source(dt.player_ref) end
         dt.prev_hp=nil
     end
     after(DT_HP_POLL_MS,dt_poll)
@@ -2817,7 +2912,7 @@ local function dt_new_mission()
     dt.hp_comp=nil; dt.hp_comp_check=0; dt.hp_reader=nil
     dt.game_killer=nil; dt.game_incapacitated=nil; dt.game_source_seen={}; dt.player_ref=nil
     dt.printed_no_health=false
-    dt_log("MISSION #"..dt.mission.." started; read-only tracking active")
+    dt_log("MISSION #"..dt.mission.." started; HP-only telemetry, unsafe killer reference polling OFF")
 end
 
 local function dt_setup()
@@ -2832,7 +2927,7 @@ local function dt_setup()
         dt.hook_status[h[1]]=ok and "registered" or "failed"
         dt_log("hook "..h[1].." -> "..(ok and "registered (not yet proven to fire in RoN)" or ("FAILED: "..tostring(pre))))
     end
-    dt_log("game attribution watch: ReadyOrNotCharacter.KilledBy / IncapacitatedBy (if readable); native damage hooks="..tostring(SWAT_AUTOPILOT_DT_NATIVE_DAMAGE_HOOKS))
+    dt_log("unsafe KilledBy/IncapacitatedBy polling disabled; native damage hooks="..tostring(SWAT_AUTOPILOT_DT_NATIVE_DAMAGE_HOOKS))
     -- Passive monitoring. F8 only switches Autopilot; the tracker stays on.
     after(DT_HP_POLL_MS,dt_poll)
 end
