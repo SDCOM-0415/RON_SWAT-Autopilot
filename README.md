@@ -42,7 +42,7 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 
 ## 与其他 Mod 共存
 
-本项目可与 [Changes in Game Mechanics（Nexus Mods #9238）](https://www.nexusmods.com/readyornot/mods/9238) 分开安装。脚本不主动改写该 Mod 的私有 Blueprint、阵营、叛变及计分表，但不同游戏版本、地图和配置下仍可能出现运行时差异。
+本项目可与 [Changes in Game Mechanics（Nexus Mods #9238）](https://www.nexusmods.com/readyornot/mods/9238) 互相兼容
 
 ## 更新日志
 
