@@ -7,6 +7,8 @@ source-code copy in the repository.
 Run: python -m unittest discover -s tests -p 'test_*.py'
 The 162 dynamic Lua checks use liblua5.4 when installed, and otherwise skip.
 """
+from modular_source import source_text
+
 import ctypes
 import ctypes.util
 from pathlib import Path
@@ -28,15 +30,14 @@ def extract(src, a, b):
 
 
 def assemble_lua():
-    source = MAIN.read_text(encoding='utf-8')
+    source = source_text()
     blocks = [
         extract(source, 'SWAT_AUTOPILOT_SWEEP_CFG={', '\nSWAT_AUTOPILOT_SAFE_HOOK_PROFILE=true'),
         extract(source, 'SWAT_AUTOPILOT_1516_FAILURE={}', 'SWAT_AUTOPILOT_1510_RECOVERY={}'),
-        extract(source, 'SWAT_AUTOPILOT_1510_RECOVERY={}', '\nlocal function closest_target('),
-        extract(source, 'SWAT_AUTOPILOT_1514_ROUTING={}', '\nlocal function closest_room('),
-        extract(source, 'SWAT_AUTOPILOT_1517_COORDINATION={}', '\n-- SDK-backed safe door eligibility.'),
-        extract(source, 'SWAT_AUTOPILOT_1512_NAV={}', '\nlocal function issue_task('),
-        extract(source, 'local function current_task_result(', '\nlocal function blue_auto_dispatch('),
+        extract(source, 'SWAT_AUTOPILOT_1510_RECOVERY={}', '\nfunction closest_target('),
+        extract(source, 'SWAT_AUTOPILOT_1514_ROUTING={}', '\nfunction closest_room('),
+        extract(source, 'SWAT_AUTOPILOT_1512_NAV={}', '\nfunction issue_task('),
+        extract(source, 'function task_handle_approach(', '\n-- ---------------------------------------------------------------- independent BLUE autonomous tasking'),
     ]
     fixture = FIXTURE.read_text(encoding='utf-8')
     assert fixture.count('-- REPLACE_WITH_PRODUCTION_LUA --') == 1
@@ -78,21 +79,24 @@ def lua54_run(payload, *, execute):
 class Behaviour1516Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.src = MAIN.read_text(encoding='utf-8')
+        cls.src = source_text()
 
     def test_main_lua54_syntax(self):
-        lua54_run(self.src, execute=False)
+        lua54_run(MAIN.read_text(encoding="utf-8"), execute=False)
+        from modular_source import module_paths
+        for path in module_paths():
+            lua54_run(path.read_text(encoding="utf-8"), execute=False)
 
     def test_162_runtime_scenarios(self):
         lua54_run(assemble_lua(), execute=True)
 
     def test_no_new_native_hook_for_observer(self):
-        observer = extract(self.src, 'SWAT_AUTOPILOT_1516_COMMAND={}', '\nlocal function issue_task(')
+        observer = extract(self.src, 'SWAT_AUTOPILOT_1516_COMMAND={}', '\nfunction issue_task(')
         self.assertNotIn('RegisterHook(', observer)
         self.assertNotIn(':SetTeam(', observer)
 
     def test_only_actual_crossing_records_graph(self):
-        code = extract(self.src, 'local function current_task_result(', '\nlocal function blue_auto_dispatch(')
+        code = extract(self.src, 'function task_handle_approach(', '\n-- ---------------------------------------------------------------- independent BLUE autonomous tasking')
         self.assertRegex(code, r'if p and crossed then\s+ctx\.smart_visited\[task\.id\]=true\s+SWAT_AUTOPILOT_1510_RECOVERY\.door_succeeded\(ctx,task\)\s+SWAT_AUTOPILOT_1516_GRAPH\.record_crossing')
         self.assertNotIn('SWAT_AUTOPILOT_1516_GRAPH.record_crossing(ctx,task,owner_role,t)',
                          code[:code.index('if p and crossed then')])
@@ -111,8 +115,8 @@ class Behaviour1516Tests(unittest.TestCase):
         self.assertNotRegex(self.src, r'graph\.edges\[task\.id\]=.*cleared')
 
     def test_mod_version_and_no_change_to_hurryup(self):
-        self.assertIn('local MOD_VERSION = "1.5.20-restrain-reported-downed"', self.src)
-        self.assertRegex(self.src, r'local HURRY_UP\s*=\s*false')
+        self.assertIn('MOD_VERSION = "1.5.21-modular-responsibilities"', self.src)
+        self.assertRegex(self.src, r'HURRY_UP\s*=\s*false')
         self.assertIn('within>=math.min(2,total)', self.src)
 
 

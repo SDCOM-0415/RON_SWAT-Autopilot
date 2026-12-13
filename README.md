@@ -1,6 +1,6 @@
 # RON SWAT Autopilot
 
-基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.20**。
+基于《严阵以待》（Ready or Not）**SWAT Autopilot** 原始 Mod 持续修改的 UE4SS Lua 队友自动调度项目，当前主线为 **v1.5.21**。
 
 > **原始项目与署名**：本项目的原始 v1.0 来自 Nexus Mods 的 [SWAT Autopilot（Mod #8900）](https://www.nexusmods.com/readyornot/mods/8900)，原始页面上传者为 **CostMillion**，原始发布于 **2026-10-06**。本 GitHub 仓库为后续修改和历史归档，**并非从零创作原始 Mod**。请保留原作者署名。
 
@@ -43,6 +43,12 @@ v1.5.17 默认模式中，队长附近经确认安全的报告和证物可让蓝
 
 技术边界和检查项目见 [区域善后与优先级说明](docs/AI_AFTERMATH_1518.md)，版本修改细节见 [CHANGELOG.md](CHANGELOG.md)。
 
+## 模块化源码与配置
+
+v1.5.21 开始采用 **UE4SS `require` 模块加载**：`Scripts/main.lua` 负责初始化，`Scripts/modules/config.lua` 集中管理 F8、DEBUG、门口距离、任务超时和寻路恢复参数，其他模块分别负责队伍命令、世界扫描、路线记忆、善后、任务状态机、蓝队护航、HUD 与伤害监测。模块通过仅属于本 Mod 的共享状态表通信，不向 `_G` 直接暴露内部函数。
+
+**升级必须同时安装 `main.lua` 和完整的 `modules/` 子目录**；只替换旧版单文件脚本会导致 `require` 加载失败。结构和离线测试说明见 [v1.5.21 模块化架构](docs/MODULAR_ARCHITECTURE_1521.md)。
+
 ## 安装
 
 需要游戏的 UE4SS Lua Mod 加载环境。可使用 Vortex 包或手动把主线文件放入：
@@ -52,7 +58,11 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 └── CostMillion - SWAT Autopilot/
     ├── enabled.txt
     └── Scripts/
-        └── main.lua  ← 仓库 Scripts/main.lua
+        ├── main.lua  ← 入口脚本
+        └── modules/  ← 必须完整安装全部 14 个模块
+            ├── config.lua
+            ├── task_runner.lua
+            └── ...（其他职责模块）
 ~~~
 
 只保留一个 SWAT Autopilot 版本，避免旧版本同时启用。需要诊断时优先暂时关闭 SubtitleProbe 等实验性原生 Hook Mod。启动任务后使用 F8 切换模式，查看游戏原生 Toast/HUD 与 `UE4SS.log`。
@@ -61,8 +71,8 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 
 ## 版本、历史与验证
 
-- `Scripts/main.lua` 是最新维护源码（v1.5.20）。
-- **所有历史源码只通过 Git commit 保存**：自 v1.0 起，每次迭代都在同一个 `Scripts/main.lua` 路径提交修改；原先重复存储的 `history/` 目录已从当前分支删除。两个 v1.0 调试变体也有各自的提交。
+- `Scripts/main.lua` 是 UE4SS 入口脚本（v1.5.21）；实际业务代码位于 `Scripts/modules/`，所有模块一同维护。
+- **历史源码仍只通过 Git commit 保存**：v1.5.20 及之前的单文件版本可在 `Scripts/main.lua` 历史中回看；自 v1.5.21 起维护入口与 `Scripts/modules/` 的多个文件。不会重新建立 `history/v*/` 之类的冗余副本。两个 v1.0 调试变体仍可查阅。
 - 可以在 GitHub 查看 [该脚本的提交历史](https://github.com/SDCOM-0415/RON_SWAT-Autopilot/commits/main/Scripts/main.lua)，选择任意提交查看当时的源码；无需在仓库里建立版本副本。
 - [CHANGELOG.md](CHANGELOG.md) 记录各版本修复细节、实机日志与验证状态；提交按版本顺序导入，**导入的提交时间不是当年的开发日期**。
 - `AGENTS.md` 是 AI 协作、原生接口安全、版本发布和回归检查规则。

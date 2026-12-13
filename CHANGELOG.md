@@ -36,6 +36,27 @@
 | **[v1.5.18](#v1518)** | 优化清房后的上铐、报告与证物收集顺序。 |
 | **[v1.5.19](#v1519)** | 修正善后顺序，确保先报告、再上铐、后收集证物。 |
 | **[v1.5.20](#v1520)** | 修复死亡人员上铐遗漏，保留先报告再约束的顺序。 |
+| **[v1.5.21](#v1521)** | 拆分 Lua 业务模块与任务状态机，移除失效调度代码。 |
+
+## v1.5.21
+
+**Lua 5.4 作用域减压与职责模块化（结构重构）**
+
+此前 `Scripts/main.lua` 的顶层局部变量逐渐逼近 Lua 5.4 **单函数最多 200 个活动局部变量**的编译限制。继续在一个 chunk 中增加 `local` 会出现编译错误。此次在不主动改变红蓝队战术策略的前提下重构源码：
+
+- **入口瘦身**：`Scripts/main.lua` 缩为约 31 行的模块引导，所有业务逻辑迁至 `Scripts/modules/` 下 **14 个 `require` 模块**：`config`、`core`、`roles_captain`、`hud_toast`、`entry`、`world_scanner`、`routing_recovery`、`aftermath`、`routing_graph`、`task_runner`、`blue_guard`、`scheduler`、`damage_tracker`、`init`。
+- **隔离共享状态**：每个模块导出一个初始化函数，以 `local _ENV=state` 连接同一 Mod 私有状态表；保留原有回调与跨模块数据共享，不将内部命名空间批量写入 `_G`。所有功能模块分别可由 Lua 5.4 编译，避免累积顶层 `local`。
+- **配置集中**：DEBUG、F8、入场／门前半径、重试与超时、SWAT 观察数量等参数集中在 `modules/config.lua`，无需在数千行主脚本中寻找。
+- **任务状态机拆分**：将原 `current_task_result` 中的接近门口、Actor 完成验证、跨门确认、破门／已开门穿越与有界超时处理拆为 5 个职责函数，保留原有阶段顺序、限制与返回语义；原函数改为短分派器。
+- **清理确实未使用的路径**：删除逻辑条件互斥、永远不能实际恢复的旧 `watch_auto` 及其无效调用；删除没有调用点的 `blue_find_attacker_tracking_captain` 与附属判断。红队 `watch_stall` 看门狗、蓝队队长保护仍保留。
+- **安装包结构升级**：Vortex ZIP 除 `enabled.txt` 与 `Scripts/main.lua` 外，必须完整包含 `Scripts/modules/*.lua`。新增 `tools/package_vortex.py` 构建和验证脚本，不包含任何第三方 Game Mechanics 资产、Pak 或 DLL。
+- **兼容性边界**：F8 四模式、队长人工命令优先、红队自主探索、蓝队动态护航、门口安全判断以及已有 Game Mechanics 兼容逻辑均按原状态机保留；未引入新原生 Hook、计分／阵营写入或交战规则修改。
+
+**验证情况**：入口及 14 个模块分别通过 Lua 5.4 语法检查；**37 项 Python 回归测试通过**，其中保留 **162 项导航与状态机模拟断言**、**28 项任务协同动态断言**及善后／报告／上铐／Game Mechanics 测试。使用模拟 UE4SS API **实际运行 `require` 加载流程**，确认冷启动的 **13 个已有 Hook**、F8 四模式顺序及定时注册与重构前一致。Vortex ZIP 16 个文件均完成 CRC 和源码逐字节比对。
+
+**尚未验证**：用户实际 Windows + Ready or Not + UE4SS 4.0.0 + Changes in Game Mechanics 环境中加载模块、重载及地图执行表现。离线加载与模拟通过不等于实机完成回归。
+
+技术文档：[v1.5.21 模块化设计与加载要求](docs/MODULAR_ARCHITECTURE_1521.md)。
 
 ## v1.5.20
 

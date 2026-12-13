@@ -2,6 +2,8 @@
 
 Dynamic tests extract v1.5.19 production issue_task() and simulate game responses.
 """
+from modular_source import source_text
+
 from pathlib import Path
 import unittest
 from test_ai_behaviour_1516 import extract, lua54_run
@@ -11,10 +13,10 @@ LUA = (Path(__file__).resolve().parents[1] / 'Scripts/main.lua')
 class ReportBeforeRestraint1519Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.src = LUA.read_text('utf-8')
+        cls.src = source_text()
 
     def test_native_dispatch_preflight_dynamic(self):
-        issue = extract(self.src, 'local function issue_task(', '\nSWAT_AUTOPILOT_153_ROLES.defer_task=')
+        issue = extract(self.src, 'function issue_task(', '\nSWAT_AUTOPILOT_153_ROLES.defer_task=')
         harness = r'''
 local checks=0
 local function check(ok,msg) checks=checks+1;assert(ok,msg) end
@@ -96,19 +98,19 @@ print('v1.5.19 report-before-restraint dispatch checks passed',checks)
     def test_all_team_fallback_order_report_before_restraint(self):
         src=self.src
         red=extract(src,'smart_dispatch=function(ctx,t,idle)', '\n-- ---------------------------------------------------------------- independent BLUE autonomous tasking')
-        blue=extract(src,'local function blue_auto_dispatch(', '\n-- Release BLUE\'s manual override')
-        guard=extract(src,'local function guard_dispatch(', '\nlocal function guard_watch(')
+        blue=extract(src,'function blue_auto_dispatch(', '\n-- Release BLUE\'s manual override')
+        guard=extract(src,'function guard_dispatch(', '\nfunction guard_watch(')
         for label,block in [('RED',red),('BLUE',blue)]:
             self.assertLess(block.find('ctx.smart_people,t'),block.find('ctx.smart_restrain,t'),label)
         self.assertLess(guard.find('safe_local(ctx.smart_people)'),guard.find('safe_local(ctx.smart_restrain)'))
 
     def test_cuff_requires_report_both_at_scan_and_at_dispatch(self):
         src=self.src
-        scan=extract(src, 'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
+        scan=extract(src, 'function scan_world(ctx, t)', '\nfunction glow_marked(')
         self.assertIn('if reported~=true and safe_person then',scan)
         self.assertIn('elseif reported==true and arrested~=true',scan)
         self.assertIn('(dead==true or incapacitated==true or surrendered==true)',scan)
-        issue=extract(src,'local function issue_task(', '\nSWAT_AUTOPILOT_153_ROLES.defer_task=')
+        issue=extract(src,'function issue_task(', '\nSWAT_AUTOPILOT_153_ROLES.defer_task=')
         self.assertIn("if item.kind=='restrain' then",issue)
         self.assertIn('})~=true',issue)
         self.assertIn('[AFTERMATH][REPORT_REQUIRED]',issue)

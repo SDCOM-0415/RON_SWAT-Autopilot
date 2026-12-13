@@ -2,6 +2,8 @@
 
 No game assets, no weapon or damage hooks, no direct arrests/score mutation.
 """
+from modular_source import source_text
+
 from pathlib import Path
 import unittest
 from test_ai_behaviour_1516 import extract, lua54_run
@@ -11,12 +13,12 @@ SOURCE=ROOT/'Scripts'/'main.lua'
 
 class Aftermath1518Tests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls): cls.src=SOURCE.read_text('utf-8')
+    def setUpClass(cls): cls.src=source_text()
 
     def test_actual_scanner_and_local_picker(self):
-        evidence_done=extract(self.src,'local function evidence_is_done(', '\nlocal function inserted(')
-        scanner=extract(self.src,'local function inserted(', '\nlocal function glow_marked(')
-        attempts=extract(self.src,'local function attempts_ok(', '\n-- v1.5.16: reasons')
+        evidence_done=extract(self.src,'function evidence_is_done(', '\nfunction inserted(')
+        scanner=extract(self.src,'function inserted(', '\nfunction glow_marked(')
+        attempts=extract(self.src,'function attempts_ok(', '\n-- v1.5.16: reasons')
         picker=extract(self.src,'SWAT_AUTOPILOT_1518_AFTERMATH={}', '\n-- v1.5.17: don\'t take a near-captain')
         harness=r'''
 local checks=0
@@ -141,7 +143,7 @@ print('v1.5.18 live Lua aftermath checks passed',checks)
         lua54_run(harness,execute=True)
 
     def test_report_before_cuff_including_confirmed_corpses(self):
-        s=extract(self.src,'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
+        s=extract(self.src,'function scan_world(ctx, t)', '\nfunction glow_marked(')
         self.assertIn('if reported~=true and safe_person then',s)
         self.assertIn('elseif reported==true and arrested~=true',s)
         self.assertIn('(dead==true or incapacitated==true or surrendered==true)',s)
@@ -149,7 +151,7 @@ print('v1.5.18 live Lua aftermath checks passed',checks)
         self.assertIn('local safe_person=(dead==true or incapacitated==true',s)
 
     def test_actor_evidence_independent_of_killer_and_global_score(self):
-        s=extract(self.src,'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
+        s=extract(self.src,'function scan_world(ctx, t)', '\nfunction glow_marked(')
         self.assertNotIn('KilledBy',s)
         self.assertNotIn('DamageCauser',s)
         self.assertNotIn('score.',s)

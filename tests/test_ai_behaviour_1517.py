@@ -3,6 +3,8 @@
 Runs real production Lua function bodies against mocked game state with
 liblua5.4; no UE4SS native calls or third-party assets.
 """
+from modular_source import source_text
+
 from pathlib import Path
 import unittest
 from test_ai_behaviour_1516 import lua54_run, extract
@@ -14,11 +16,11 @@ MAIN = ROOT / 'Scripts' / 'main.lua'
 class ObjectiveCoordination1517Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = MAIN.read_text(encoding='utf-8')
+        cls.source = source_text()
 
     def test_dynamic_objective_handoff_and_crowding_scenarios(self):
         src = self.source
-        objectives = extract(src, 'SWAT_AUTOPILOT_1517_OBJECTIVES={}', '\nlocal function score_snapshot(ctx)')
+        objectives = extract(src, 'SWAT_AUTOPILOT_1517_OBJECTIVES={}', '\nfunction score_snapshot(ctx)')
         coordination = extract(src, 'SWAT_AUTOPILOT_1517_COORDINATION={}', '\n-- SDK-backed safe door eligibility.')
         lua = r'''
 local checks=0
