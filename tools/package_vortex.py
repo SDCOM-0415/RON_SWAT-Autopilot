@@ -10,7 +10,7 @@ import argparse
 import sys
 
 ROOT = Path(__file__).resolve().parents[1] if Path(__file__).parent.name == 'tools' else Path(__file__).parent
-PREFIX = 'ue4ss/Mods/CostMillion - SWAT Autopilot'
+PREFIX = 'ue4ss/Mods/SDCOM - SWAT Autopilot'
 
 
 def build(output: Path):

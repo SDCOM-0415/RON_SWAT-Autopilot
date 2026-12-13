@@ -37,6 +37,24 @@
 | **[v1.5.19](#v1519)** | 修正善后顺序，确保先报告、再上铐、后收集证物。 |
 | **[v1.5.20](#v1520)** | 修复死亡人员上铐遗漏，保留先报告再约束的顺序。 |
 | **[v1.5.21](#v1521)** | 拆分 Lua 业务模块与任务状态机，移除失效调度代码。 |
+| **[v1.5.22](#v1522)** | 借鉴 Mod 生态改进人员统计、旧命令反馈，并调整 SDCOM 署名与致谢。 |
+
+## v1.5.22
+
+**基于实际下载归档的兼容审查与独立改进**
+
+维护者提供 SWAT Unleashed、SWAT Auto Clear / MapSweep、MissionObjectiveCounter、Tactical Command Tablet、RoN Black、SwatPathAround、More SWAT、Optimized SWAT Entry Spacing 及安装管理相关压缩包。本轮逐包核对了 Lua/C++ 可审查文件与 PAK/DLL 的区别，避免把第三方二进制误当作源代码。
+
+- **新命令活动与旧活动隔离**：`task_runner.lua` 在向原生 SWATManager 派单前记录队员已有 `CurrentActivity` 的 Actor 标识，后续轮询不会把同一旧 `MoveTo` 当作新命令成功进入活动的证据。仅调整反馈可信度，不改变原生作战/破门调用签名。
+- **任务人数诊断**：`world_scanner.lua` 新增只读 `GetSuspectCount` / `GetCivilianCount` out 参数读取，在 RED 调度游戏线程内每约 45 秒输出 `[OBJECTIVE][PERSONNEL]`。若接口异常、数据不全或经理未就绪则用 `?` 表示，**不将未知当作 0**；仅用于诊断，不把总数归因到单个 Actor 或房间。
+- **第三方命令提供者提示**：若加载时发现 SWAT Unleashed 公开的函数绑定，输出一次 `[COMPAT][SWAT_UNLEASHED]`。不调用第三方指挥 API、不重复注册该 Mod 的 Hook、不承诺能检测所有安装顺序。
+- **作者与安装目录**：二次开发显示作者改为 **SDCOM**；完整保留 **CostMillion** 原作署名。新 Vortex 安装根目录 `SDCOM - SWAT Autopilot`，请先禁用并删除旧的 `CostMillion - SWAT Autopilot`，避免同时加载两份。
+- **README 长期致谢**：只更新稳定作者归属、安装目录和相关 Mod 的原作链接；不加入版本更新内容，详细技术与版本更新仅在本 CHANGELOG。
+- **未直接移植**：没有打包或修改第三方 PAK、DLL、SDK、许可证文件；MapSweep、RoN Black 的 PAK 不作为可审计的 Lua 源码，陷阱、传送、碰撞、进门并行和原生 DLL 行为尚待独立签名/实机测试。
+
+**验证**：Lua 5.4 模块语法及离线加载通过，原有导航与任务回归保持一致；**41 项 Python 测试通过**，包括针对新旧原生活动区分和人员统计 nil 与 0 差异的真实 Lua 动态场景。Vortex 16 文件的目录、CRC、源码字节一致性检查通过。新增功能**尚未在 Ready or Not 中进行实机验证**。
+
+详细分析：[第三方 Mod 上传归档与整合边界](docs/ECOSYSTEM_INTEGRATION_1522.md)。
 
 ## v1.5.21
 

@@ -1,4 +1,4 @@
--- SWAT Autopilot v1.5.21 / task_runner
+-- SWAT Autopilot v1.5.22 / task_runner
 -- Factory installed into a private shared mod environment.
 return function(state)
     local _ENV = state
@@ -135,7 +135,22 @@ end
 -- v1.5.16: feedback is OBSERVATION of native SWAT activity, never proof
 -- that GiveMove/Breach/Search succeeded. No new native hooks are installed.
 SWAT_AUTOPILOT_1516_COMMAND={}
-function SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,phase,t)
+function SWAT_AUTOPILOT_1516_COMMAND.baseline(ctx,role)
+    local seen={}
+    local members=split_roles() and SWAT_AUTOPILOT_153_ROLES.team_members(ctx,role) or (ctx.swats or {})
+    for _,sw in ipairs(members) do
+        local pawn_id=valid(sw.pawn) and object_id(sw.pawn) or nil
+        if pawn_id and valid(sw.ctl) then
+            local ok,act=pcall(function() return sw.ctl.CurrentActivity end)
+            if ok and valid(act) then
+                local act_id=object_id(act)
+                if act_id then seen[pawn_id]=act_id end
+            end
+        end
+    end
+    return seen
+end
+function SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,phase,t,baseline)
     if not (ctx and task) then return end
     if not task.command_serial then
         ctx.smart_command_serial=(ctx.smart_command_serial or 0)+1
@@ -146,6 +161,7 @@ function SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,phase,t)
     task.command_activity_seen=nil
     task.command_motion_seen=nil
     task.command_member_samples=nil
+    task.command_baseline=baseline
     smartlog(string.format('[CMD][SUBMITTED] #%d %s %s %s; native outcome not yet confirmed',
         task.command_serial,tostring(task.role),tostring(phase),tostring(task.label)))
 end
@@ -181,9 +197,9 @@ function SWAT_AUTOPILOT_1516_COMMAND.poll(ctx,task,role,t)
     task.command_member_samples=task.command_member_samples or {}
     local moved=false
     for _,sw in ipairs(members) do
+        -- Identity must be shared by position and activity checks for this pawn.
+        local id=valid(sw.pawn) and object_id(sw.pawn) or nil
         if valid(sw.pawn) then
-            -- Actor identity rather than list index: officers may reorder.
-            local id=object_id(sw.pawn)
             local pos=loc(sw.pawn)
             if id and pos then
                 local prev=task.command_member_samples[id]
@@ -199,7 +215,11 @@ function SWAT_AUTOPILOT_1516_COMMAND.poll(ctx,task,role,t)
                 local okdone,done=pcall(function() return a:IsActivityComplete() end)
                 if not (okdone and done==true) then
                     local okname,act=pcall(function() return name(a) end)
-                    if okname and SWAT_AUTOPILOT_1516_COMMAND.accepts(task,act) then
+                    local activity_id=object_id(a)
+                    local same_old_activity=(id and activity_id and task.command_baseline
+                        and task.command_baseline[id]==activity_id)
+                    if okname and not same_old_activity
+                        and SWAT_AUTOPILOT_1516_COMMAND.accepts(task,act) then
                         SWAT_AUTOPILOT_1516_COMMAND.activity(ctx,role,act,t)
                     end
                 end
@@ -258,6 +278,9 @@ function issue_task(ctx,item,t,score,team,slot_name)
         end
     end
     local initial_dist=(origin and item.pos) and dist(origin,item.pos) or 0
+    -- Capture the old team's native activities BEFORE giving the new order.
+    -- Merely seeing an old MoveTo activity later cannot earn a fresh wait grace.
+    local prior_activities=SWAT_AUTOPILOT_1516_COMMAND.baseline(ctx,owner_role)
     local used="GiveSearchAndSecureCommand"
     local ok,err,step
     if item.kind=="door" then
@@ -306,7 +329,7 @@ function issue_task(ctx,item,t,score,team,slot_name)
                     last_motion_pos=origin,last_motion_t=t,initial_dist=initial_dist,role=owner_role,
                     aftermath=item.aftermath==true}
     SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,ctx[slot_name],
-        step=='approach' and 'APPROACH' or 'SEARCH',t)
+        step=='approach' and 'APPROACH' or 'SEARCH',t,prior_activities)
     if step=='approach' then
         SWAT_AUTOPILOT_1511_FAST.observe_stage(ctx,owner_role,ctx[slot_name],t)
         ctx[slot_name].last_member_motion_t=t
@@ -343,6 +366,7 @@ function SWAT_AUTOPILOT_1510_RECOVERY.try_traverse(ctx,task,t,role,reason)
     if task.traverse_sent then return false end
     local dest=SWAT_AUTOPILOT_1512_NAV.traverse_target(task)
     if not dest then return false end
+    local prior=SWAT_AUTOPILOT_1516_COMMAND.baseline(ctx,role)
     local ok,err=own_order(function() ctx.mgr:GiveMoveCommand(task.team,dest) end)
     if not ok then
         smartlog('[RECOVERY][TRAVERSE_ERROR] '..tostring(task.label)..' '..tostring(err))
@@ -357,7 +381,7 @@ function SWAT_AUTOPILOT_1510_RECOVERY.try_traverse(ctx,task,t,role,reason)
     task.timeout=SWAT_AUTOPILOT_SWEEP_CFG.open_door_traverse_s
     task.last_motion_pos=command_origin(ctx,role)
     task.last_motion_t=t
-    SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,'TRAVERSE',t)
+    SWAT_AUTOPILOT_1516_COMMAND.begin(ctx,task,'TRAVERSE',t,prior)
     SWAT_AUTOPILOT_1512_NAV.traverse_motion(ctx,role,task,t)
     smartlog('[NAV][TRAVERSE]'..' open; offset into room='..
         tostring(SWAT_AUTOPILOT_SWEEP_CFG.open_door_offset)..' units; reason='..tostring(reason))
@@ -827,6 +851,7 @@ smart_dispatch=function(ctx,t,idle)
     end
     scan_world(ctx,t)
     SWAT_AUTOPILOT_1516_GRAPH.health(ctx,t)
+    SWAT_AUTOPILOT_PERSONNEL_DIAG.poll(ctx,t)
     if ((score.rp==0 and #(ctx.smart_people or {})>0)
         or (score.ep==0 and #(ctx.smart_evidence or {})>0))
         and t-(ctx.score_actor_divergence_log_t or -1e9)>=30 then

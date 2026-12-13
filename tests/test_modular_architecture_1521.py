@@ -63,7 +63,7 @@ class ModularArchitecture1521Tests(unittest.TestCase):
                             '--output',str(out)],check=True,capture_output=True,text=True)
             with ZipFile(out) as z:
                 self.assertIsNone(z.testzip())
-                prefix='ue4ss/Mods/CostMillion - SWAT Autopilot/'
+                prefix='ue4ss/Mods/SDCOM - SWAT Autopilot/'
                 files=[MAIN,*module_paths(),ROOT/'enabled.txt']
                 self.assertEqual(len(z.namelist()),len(files))
                 for path in files:

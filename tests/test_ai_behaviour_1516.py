@@ -115,7 +115,7 @@ class Behaviour1516Tests(unittest.TestCase):
         self.assertNotRegex(self.src, r'graph\.edges\[task\.id\]=.*cleared')
 
     def test_mod_version_and_no_change_to_hurryup(self):
-        self.assertIn('MOD_VERSION = "1.5.21-modular-responsibilities"', self.src)
+        self.assertIn('MOD_VERSION = "1.5.22-ecosystem-reviewed"', self.src)
         self.assertRegex(self.src, r'HURRY_UP\s*=\s*false')
         self.assertIn('within>=math.min(2,total)', self.src)
 

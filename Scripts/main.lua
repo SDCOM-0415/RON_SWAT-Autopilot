@@ -1,4 +1,4 @@
---[[ SWAT Autopilot v1.5.21 — UE4SS module bootstrap
+--[[ SWAT Autopilot v1.5.22 — UE4SS module bootstrap
 Original SWAT Autopilot by CostMillion. Subsequent modifications are unofficial.
 All gameplay code lives in Scripts/modules; keep exactly one copy installed.
 ]]

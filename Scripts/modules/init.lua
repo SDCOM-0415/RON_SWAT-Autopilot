@@ -1,8 +1,15 @@
--- SWAT Autopilot v1.5.21 / init
+-- SWAT Autopilot v1.5.22 / init
 -- Factory installed into a private shared mod environment.
 return function(state)
     local _ENV = state
 -- ---------------------------------------------------------------- init
+-- SWAT Unleashed exposes these optional bridge globals when present.
+-- Never auto-route orders to another command owner from this project: its
+-- SDK warns that a successful dispatch is NOT proof of an in-game action.
+if type(rawget(_G,'SWATUnleashedRefV1'))=='function'
+    or type(rawget(_G,'SWATUnleashedOrderV1'))=='function' then
+    log('[COMPAT][SWAT_UNLEASHED] native command provider detected; simultaneous autonomous command ownership may conflict. No external API calls issued.')
+end
 watch_activities()
 watch_waiting()
 monitor_captain_commands()

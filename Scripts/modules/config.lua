@@ -3,7 +3,8 @@
 return function(state)
     local _ENV = state
 --[[
-    SWAT Autopilot v1.5.21 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.22 by SDCOM (UE4SS) - Ready or Not
+    Based on the original SWAT Autopilot by CostMillion (Nexus #8900).
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -23,8 +24,8 @@ return function(state)
 ]]
 
 MOD_NAME = "SWAT Autopilot"
-MOD_VERSION = "1.5.21-modular-responsibilities"
-MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
+MOD_VERSION = "1.5.22-ecosystem-reviewed"
+MOD_AUTHOR = "SDCOM"
 
 -- ---------------------------------------------------------------- settings
 DEBUG = true                  -- true: print detailed logs in the UE4SS console
@@ -107,6 +108,8 @@ SWAT_AUTOPILOT_SWEEP_CFG={
     crowding_near_s=6, crowding_member_gap=130, crowding_retry_s=26,
     aftermath_radius=950, aftermath_origin_radius=1450,
     aftermath_hold_max_s=65, aftermath_log_s=18,
+    -- Read-only, throttled personnel totals for diagnosing unfinished objectives.
+    personnel_diag_interval_s=45,
 }
 SWAT_AUTOPILOT_SAFE_HOOK_PROFILE=true -- reduce native hook surface during crash isolation
 SMART_GLOW_RADIUS = 550       -- approximate cleared-zone radius around a deployed glowstick

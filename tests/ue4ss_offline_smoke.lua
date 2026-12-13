@@ -35,7 +35,7 @@ for i=1,40 do
     if name=='_ENV' then s=value break end
 end
 assert(type(s)=='table','F8 callback lost module-private state')
-assert(s.MOD_VERSION=='1.5.21-modular-responsibilities')
+assert(s.MOD_VERSION=='1.5.22-ecosystem-reviewed')
 assert(s.SWAT_AUTOPILOT_SWEEP_CFG.open_door_offset==180)
 assert(s.mode==1 and s.enabled==true)
 assert(type(s.smart_dispatch)=='function' and type(s.current_task_result)=='function')

@@ -4,7 +4,7 @@
 
 ## 原始项目、归属与使用限制
 
-- **原始 Mod**：[SWAT Autopilot — Nexus Mods #8900](https://www.nexusmods.com/readyornot/mods/8900)；Nexus 页面显示原始公开版本 **1.0**，上传者 **CostMillion**，上传日期 **2026-10-06**。原始脚本头部亦保留 “by CostMillion”。
+- **原始 Mod**：[SWAT Autopilot — Nexus Mods #8900](https://www.nexusmods.com/readyornot/mods/8900)；Nexus 页面显示原始公开版本 **1.0**，上传者 **CostMillion**，上传日期 **2026-10-06**。入口头部保留原作 CostMillion 署名，运行时二次开发作者显示 SDCOM。
 - 本仓库 `SDCOM-0415/RON_SWAT-Autopilot` 是基于该原始 Mod 的**后续修改、调试与历史归档仓库**，不得把全部原始代码归功于本仓库，也不得删除原作者署名。
 - 原始作品的 Nexus 页面与本仓库不等同。未核实明确授权前，不自行附加 MIT、GPL 等许可证，不声称原作者授权无限制再分发；任何公开 Release、历史二进制、第三方资产再分发，先核实原作授权及平台规则。
 - 不包含 Ready or Not 游戏原始 `.pak`、游戏 SDK 全量 dump、`.usmap`、第三方插件二进制、个人 Crash Dump 或未脱敏日志。
@@ -18,7 +18,7 @@
 | `Scripts/main.lua` | **v1.5.21 起仅做 UE4SS require 模块引导**；不得把业务代码重新堆回入口 |
 | `Scripts/modules/*.lua` | 14 个职责模块，私有共享状态与 UE4SS 回调，包含红蓝队调度和 DamageTracker |
 | `Scripts/modules/config.lua` | DEBUG、F8 与所有半径、间隔、超时等调参配置 |
-| `tools/package_vortex.py` | 生成含 14 个模块的 Vortex ZIP，并核查路径／CRC／源码一致性 |
+| `tools/package_vortex.py` | 生成 `SDCOM - SWAT Autopilot` 的 Vortex ZIP，并核查路径／CRC／源码一致性 |
 | `enabled.txt` | UE4SS Mod 启用标记 |
 | `git log -- Scripts/main.lua` | **唯一的历史源码记录机制**：每个版本独立 commit，对同一个文件逐次修改；包含 1.0 时期的两个调试阶段 |
 | `README.md` | 长期稳定的项目介绍、功能、模式、安装、兼容性和授权说明；**不记录版本号、版本更新内容或版本专题，仅保留一个 CHANGELOG.md 入口** |
@@ -38,6 +38,8 @@
 | `tests/test_ai_aftermath_1518.py` | 26 项动态 Lua 善后行为场景和静态守护检查 |
 | `docs/MODULAR_ARCHITECTURE_1521.md` | require 模块边界、初始化次序、私有状态与测试说明 |
 | `tests/test_modular_architecture_1521.py` | 各模块语法、加载、F8/Hook 及 Vortex ZIP 回归 |
+| `tests/test_ecosystem_integration_1522.py` | 只读人员统计、旧活动误归因、作者与新包路径的 Lua 动态回归 |
+| `docs/ECOSYSTEM_INTEGRATION_1522.md` | 用户提供的第三方 Mod 归档审查、兼容性与独立实现边界 |
 | `tests/modular_source.py`、`tests/ue4ss_offline_smoke.lua` | 从实际模块读取代码供历史场景测试、模拟 UE4SS 启动 |
 
 历史提交是从当时保存的版本包按顺序**重新导入**，本次 Git commit 的日期不是原版源码的最初开发日期。禁止伪造旧提交时间或将重新构建版本说成原作者原版发行包。**不要建立 `history/v*/main.lua`、`old/`、`versions/` 等冗余历史源码目录。v1.5.20 及更早可通过 `git show <commit-sha>:Scripts/main.lua` 查单文件历史；v1.5.21 起的业务修改应直接维护 `Scripts/modules/` 中对应职责文件及入口，并以独立 Git commit 归档。**
@@ -131,6 +133,16 @@
 - 对 `task_handle_approach`、`task_handle_actor_progress`、`task_handle_door_crossing`、`task_handle_breach_traverse` 和 `task_handle_timeout` 的修改须保持原生安全门槛、真正跨门检查、返回值与超时上限。
 - 必须运行 `python -m unittest discover -s tests -p 'test_*.py'`；其模块实际加载检查、Lua 5.4 各文件语法测试、原有 162+28 动态场景及 Game Mechanics 回归均不可跳过。用 `python tools/package_vortex.py --output ...` 生成完整模块包。
 
+## 二次开发署名与第三方研究（v1.5.22）
+
+- 维护者显示名称为 **SDCOM**，配置项 `MOD_AUTHOR` 和新 Vortex 安装目录一致；原始作者 **CostMillion** 的原作署名与 Nexus #8900 链接**必须保留**。不得借更名把原作者贡献声称为 SDCOM 独创。
+- README 的「感谢与致敬」列真实原作与技术参考链接，只属于**长期稳定的归属信息**，不得写版本修复记录；版本更新仅放 `CHANGELOG.md`。
+- 使用第三方 Mod 的公开说明、用户提供包内文档研究设计，不直接复制其代码、PAK、DLL、UE4SS 主程序或受限制游戏资产。MIT/Apache/GPL 的许可不自动覆盖本项目原作。
+- `[OBJECTIVE][PERSONNEL]` 的嫌疑人／平民计数仅为只读诊断，某个字段无法读取必须当作未知，不可变成零或据此确认房间安全。
+- 新命令的活动反馈应排除派单前已经存在的同一 `CurrentActivity`，不得将旧活动冒充新原生命令的执行证明；只有实际移动和目标状态验证才有更高可信度。
+- `SWATUnleashedRefV1` / `SWATUnleashedOrderV1` 仅用于可选共存提示，不在未经专门验证的情况下自动把 Autopilot 命令转给其他 Mod。
+- 对照说明及测试：[上传 Mod 审查与独立整合](docs/ECOSYSTEM_INTEGRATION_1522.md)。
+
 ## UE4SS Hook、UObject 与崩溃风险
 
 1. **`:get()` 仅用于确认为 Hook 参数的封装类型**。普通 `obj.Field` 属性值与原生函数返回的 UObject 不得无条件传入 `dt_unwrap` 或调用 `:get()`。历史版本曾在 DamageTracker 的 `KilledBy` / `IncapacitatedBy` 查询中触发 C++ 访问冲突。
@@ -145,7 +157,7 @@
 - 改动先对应实际问题与相关代码路径，优先最小可验证修复，不为让派单日志更密集而取消合法安全门槛。
 - 先读取当局 `UE4SS.log`，核实**Mod 版本、F8 模式、任务 ID、调度心跳、派单对象、派单至释放耗时、原生调用 BEGIN/END、错误与各队员位移**；跨任务日志须切分，不能混用不同局状态。
 - Lua 静态检查：`luac -p Scripts/main.lua`（与项目目标 Lua 5.4 对齐）。对改动覆盖模式①～④、金队重定向、持久命令 30 秒恢复、单队员停滞/两人持续移动、门开关、失败退避、任务计分、异常后调度自恢复等模拟回归。
-- Vortex 包目标结构：`ue4ss/Mods/CostMillion - SWAT Autopilot/` 下的 `enabled.txt`、`Scripts/main.lua` **及全部 `Scripts/modules/*.lua`**。检查 ZIP CRC、各个模块是否齐全及与仓库逐字节一致，不能继续交付只有入口脚本的旧版 ZIP。
+- Vortex 包目标结构：`ue4ss/Mods/SDCOM - SWAT Autopilot/` 下的 `enabled.txt`、`Scripts/main.lua` **及全部 `Scripts/modules/*.lua`**。升级必须禁用并移除旧的 `CostMillion - SWAT Autopilot` Mod 目录，避免双启动。检查 ZIP CRC、各个模块是否齐全及与仓库逐字节一致，不能继续交付只有入口脚本的旧版 ZIP。
 - **严格区分验证层级**：Lua 语法检查、模拟测试、CI、Ready or Not 实机测试、跨版本实机测试。不得把“已通过语法/模拟”写成“彻底修复原生崩溃”“已实机验证”。
 - 未经用户明确要求不要新增外部联网、遥测、日志自动上传、修改游戏二进制、反作弊绕过或第三方插件依赖。
 - 不要将未经脱敏的用户日志、崩溃转储、路径、IP、设备标识提交公开仓库。

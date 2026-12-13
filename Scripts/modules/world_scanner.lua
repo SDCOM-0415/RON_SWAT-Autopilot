@@ -1,4 +1,4 @@
--- SWAT Autopilot v1.5.21 / world_scanner
+-- SWAT Autopilot v1.5.22 / world_scanner
 -- Factory installed into a private shared mod environment.
 return function(state)
     local _ENV = state
@@ -163,6 +163,41 @@ function get_score_count(mgr, fname, keys)
         end
     end
     return out[keys[1]],out[keys[2]]
+end
+
+-- Inspired by the open, read-only diagnostic approach documented in
+-- Nokama0/MissionObjectiveCounter. This is independently implemented and
+-- never used as proof that a specific person or room has been secured.
+SWAT_AUTOPILOT_PERSONNEL_DIAG = {}
+function SWAT_AUTOPILOT_PERSONNEL_DIAG.read(mgr, method, keys)
+    if not valid(mgr) then return nil end
+    local args = {}
+    for i=1,#keys do args[i]={} end
+    local ok = pcall(function() mgr[method](mgr,table.unpack(args)) end)
+    if not ok then return nil end
+    local out = {}
+    for _,key in ipairs(keys) do
+        local num = nil
+        for _,arg in ipairs(args) do
+            if arg[key]~=nil then num=tonumber(arg[key]); break end
+        end
+        if type(num)~='number' or num<0 or num~=num then return nil end
+        out[key]=num
+    end
+    return out
+end
+function SWAT_AUTOPILOT_PERSONNEL_DIAG.poll(ctx,t)
+    if not ctx or t-(ctx.personnel_diag_t or -1e9)
+        <(SWAT_AUTOPILOT_SWEEP_CFG.personnel_diag_interval_s or 45) then return end
+    ctx.personnel_diag_t=t
+    local s=SWAT_AUTOPILOT_PERSONNEL_DIAG.read(ctx.scoring,'GetSuspectCount',
+        {'OutReported','OutArrested','OutKilled','OutTotal'})
+    local c=SWAT_AUTOPILOT_PERSONNEL_DIAG.read(ctx.scoring,'GetCivilianCount',
+        {'OutReported','OutInjured','OutKilled','OutArrested','OutTotal'})
+    local function fmt(v,field) return v and tostring(v[field]) or '?' end
+    smartlog(string.format('[OBJECTIVE][PERSONNEL] suspects reported=%s arrested=%s killed=%s total=%s; civilians reported=%s arrested=%s injured=%s killed=%s total=%s; read-only, missing=?',
+        fmt(s,'OutReported'),fmt(s,'OutArrested'),fmt(s,'OutKilled'),fmt(s,'OutTotal'),
+        fmt(c,'OutReported'),fmt(c,'OutArrested'),fmt(c,'OutInjured'),fmt(c,'OutKilled'),fmt(c,'OutTotal')))
 end
 
 -- MissionObjectiveCounter documents the reflected three-out-argument signature.

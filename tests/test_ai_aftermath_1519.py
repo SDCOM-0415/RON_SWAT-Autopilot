@@ -44,7 +44,7 @@ local function own_order(fn) local ok,err=pcall(fn);return ok,err end
 local function record_attempt(ctx,item,t) ctx.attempts=(ctx.attempts or 0)+1 end
 local SMART_RANGE,SMART_TASK_S=3000,24
 local SWAT_AUTOPILOT_SWEEP_CFG={travel_max_s=160,travel_speed=260}
-local SWAT_AUTOPILOT_1516_COMMAND={begin=function(ctx,task,phase,t) task.command_phase=phase end}
+local SWAT_AUTOPILOT_1516_COMMAND={begin=function(ctx,task,phase,t) task.command_phase=phase end, baseline=function() return {} end}
 local SWAT_AUTOPILOT_1514_ROUTING={mark_rearm=function() end}
 local SWAT_AUTOPILOT_153_ROLES={door_stage_ready=function() return true,2,2,100 end,door_commandable=function() return true end}
 local SWAT_AUTOPILOT_1511_FAST={observe_stage=function() end}
