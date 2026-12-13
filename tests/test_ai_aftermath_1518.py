@@ -102,32 +102,37 @@ scan_world(ctx,64)
 local report_living=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,64,'guard_task')
 check(report_living and report_living.id==compliant.id and report_living.kind=='report',
     'surrendered person must be reported BEFORE cuffing')
-check(#ctx.smart_restrain==0,'cannot enqueue cuff while compliant is unreported')
+check(#ctx.smart_restrain==1 and ctx.smart_restrain[1].id==body.id..':restrain',
+    'reported corpse remains an eligible cuff target before evidence')
 compliant.bIsReported=true
 scan_world(ctx,77)
 local cuff_task=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,77,'guard_task')
-check(cuff_task and cuff_task.kind=='restrain' and cuff_task.id==compliant.id..':restrain',
-    'only after verified report can the cuff task appear')
+check(cuff_task and cuff_task.kind=='restrain' and cuff_task.id==body.id..':restrain',
+    'reported corpse must be cuffed before any evidence is collected')
 check(#ctx.smart_people==0,'previously reported people no longer need reporting')
-compliant.bIsArrested=true
+body.bIsArrested=true
 scan_world(ctx,90)
-local collect1=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,90,'guard_task')
-check(collect1 and collect1.id==e1.id,'first weapon after report and cuffs')
-e1.bIsCollected=true
+local cuff_living=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,90,'guard_task')
+check(cuff_living and cuff_living.id==compliant.id..':restrain','living reported suspect cuffed after corpse')
+compliant.bIsArrested=true
 scan_world(ctx,103)
-local collect2=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,103,'guard_task')
+local collect1=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,103,'guard_task')
+check(collect1 and collect1.id==e1.id,'first weapon after both reported people are cuffed')
+e1.bIsCollected=true
+scan_world(ctx,116)
+local collect2=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,116,'guard_task')
 check(collect2 and collect2.id==e2.id,'second evidence required regardless of killer')
 e2.bIsCollected=true
-scan_world(ctx,116)
-local done,remaining=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,116,'guard_task')
-check(done==nil and remaining==0,'nothing pending after reports, cuffs, physical evidence')
-body.bIsReported=false;body.killer='player';scan_world(ctx,129)
-local new_report=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,129,'guard_task')
+scan_world(ctx,129)
+local done,remaining=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,129,'guard_task')
+check(done==nil and remaining==0,'nothing pending after all reported bodies and people cuffed, physical evidence')
+body.bIsReported=false;body.killer='player';scan_world(ctx,142)
+local new_report=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,142,'guard_task')
 check(new_report and new_report.id==body.id,'killer identity irrelevant to reporting')
-ctx.smart_attempts[body.id]={n=1,t=129}
-local deferred,count=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,130,'guard_task')
+ctx.smart_attempts[body.id]={n=1,t=142}
+local deferred,count=SWAT_AUTOPILOT_1518_AFTERMATH.pick(ctx,origin,143,'guard_task')
 check(deferred==nil and count==1,'report cooldown must not promote evidence')
-check(not SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,count,130,'smart_task'),'BLUE lease stays independent')
+check(not SWAT_AUTOPILOT_1518_AFTERMATH.hold(ctx,count,143,'smart_task'),'BLUE lease stays independent')
 print('v1.5.18 live Lua aftermath checks passed',checks)
 '''
         # keep the production snippet, don't use a copied implementation
@@ -135,11 +140,11 @@ print('v1.5.18 live Lua aftermath checks passed',checks)
         harness=harness.replace('-- REPLACE --',evidence_done+'\n'+scanner+'\n'+attempts+'\n'+picker)
         lua54_run(harness,execute=True)
 
-    def test_report_before_cuff_and_never_cuff_confirmed_corpses(self):
+    def test_report_before_cuff_including_confirmed_corpses(self):
         s=extract(self.src,'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
         self.assertIn('if reported~=true and safe_person then',s)
-        self.assertIn('elseif reported==true and arrested~=true and dead~=true',s)
-        self.assertIn('(surrendered==true or incapacitated==true)',s)
+        self.assertIn('elseif reported==true and arrested~=true',s)
+        self.assertIn('(dead==true or incapacitated==true or surrendered==true)',s)
         self.assertIn("'restrain'",s)
         self.assertIn('local safe_person=(dead==true or incapacitated==true',s)
 

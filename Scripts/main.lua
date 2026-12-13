@@ -1,5 +1,5 @@
 --[[
-    SWAT Autopilot v1.5.19 by CostMillion (UE4SS) - Ready or Not
+    SWAT Autopilot v1.5.20 by CostMillion (UE4SS) - Ready or Not
 
     At the start of the mission your SWAT squad enters the building on its own:
       1. the nearest available outside entry door is selected,
@@ -19,7 +19,7 @@
 ]]
 
 local MOD_NAME = "SWAT Autopilot"
-local MOD_VERSION = "1.5.19-report-before-restraint"
+local MOD_VERSION = "1.5.20-restrain-reported-downed"
 local MOD_AUTHOR = "CostMillion (unofficial four-mode Captain First extension)"
 
 -- ---------------------------------------------------------------- settings
@@ -1466,17 +1466,18 @@ local function scan_world(ctx, t)
                     ctx.smart_active_suspects[#ctx.smart_active_suspects+1]=position
                 end
             end
-            -- Report confirmed safe people FIRST, then restrain living compliant
-            -- people. Never infer that cuffing happened from a report or that a
-            -- report happened from a cuff. A surrendered person is reportable
-            -- even before being cuffed (the in-game prerequisite requested by
-            -- the maintainer); unknown report state fails closed for restraint.
+            -- Report first, THEN restrain any still-unsecured safe person,
+            -- including dead/ragdoll or incapacitated suspects and civilians.
+            -- Ready or Not permits restraining downed bodies after reporting;
+            -- dead is NOT the same as already handcuffed. Surrendered living
+            -- people follow the same report prerequisite. Missing report state
+            -- fails closed for restraint; do not fabricate either actor state.
             local safe_person=(dead==true or incapacitated==true
                 or arrested==true or surrendered==true)
             if reported~=true and safe_person then
                 inserted(ctx.smart_people,seen_people,person,position,'report',item.short)
-            elseif reported==true and arrested~=true and dead~=true
-                and (surrendered==true or incapacitated==true) then
+            elseif reported==true and arrested~=true
+                and (dead==true or incapacitated==true or surrendered==true) then
                 inserted(ctx.smart_restrain,seen_restrain,person,position,'restrain',item.short)
             end
         end
@@ -2210,14 +2211,17 @@ local function issue_task(ctx,item,t,score,team,slot_name)
     local origin=command_origin(ctx,owner_role)
     if not valid(ctx.mgr) or not item.pos then return false end
     -- Recheck at DISPATCH as well as during scanning: an old cached restraint
-    -- candidate must never bypass the prerequisite report on this actor.
-    -- Only report-confirmed, still living and compliant persons are eligible.
+    -- candidate must never bypass a verified report on this actor.
+    -- Dead/downed people CAN be cuffed in Ready or Not after being reported.
+    -- Do not confuse bIsDead with bIsArrested/bHandcuffed and do not send a
+    -- new order if the person is already restrained or their state is unsafe.
     if item.kind=='restrain' then
         local obj=item.obj
         if not valid(obj)
             or known_flag(obj,{"bHasBeenReported","bIsReported","bReported","bWasReported"})~=true
-            or known_flag(obj,{"bIsDead","bDead"})==true
-            or (known_flag(obj,{"bIsSurrendered","bSurrendered","bHasSurrendered","bIsCompliant"})~=true
+            or known_flag(obj,{"bIsArrested","bArrested","bHandcuffed","bIsHandcuffed","bIsRestrained"})==true
+            or (known_flag(obj,{"bIsDead","bDead"})~=true
+                and known_flag(obj,{"bIsSurrendered","bSurrendered","bHasSurrendered","bIsCompliant"})~=true
                 and known_flag(obj,{"bIsIncapacitated","bIncapacitated","bIsUnconscious"})~=true) then
             ctx.smart_world_t=nil
             smartlog('[AFTERMATH][REPORT_REQUIRED] restraint deferred until actor report and safe state confirmed: '..tostring(item.label))
@@ -2548,13 +2552,9 @@ local function current_task_result(ctx,t,score,slot_name)
         smartlog('[AFTERMATH][REPORT_REQUIRED] report state lost during restraint task: '..tostring(task.label))
         return false
     end
-    if task.kind=='restrain' and known_flag(task.obj,{"bIsDead","bDead"})==true then
-        -- A newly deceased suspect is no longer a restraint target; re-scan
-        -- for the still-required body report without claiming arrest success.
-        ctx.smart_world_t=nil
-        ctx[slot_name]=nil
-        return false
-    end
+    -- A person becoming downed or dying mid-task does NOT cancel the
+    -- restraint requirement. The native AI may cuff downed bodies after a
+    -- verified report; success is still confirmed only by actor handcuff flags.
     if task.kind=='restrain' and known_flag(task.obj,
         {"bIsArrested","bArrested","bHandcuffed","bIsHandcuffed","bIsRestrained"})==true then
         ctx.smart_resolved=ctx.smart_resolved or {}

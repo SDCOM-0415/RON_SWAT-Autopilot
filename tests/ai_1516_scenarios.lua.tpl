@@ -37,6 +37,7 @@ local SMART_ARRIVAL_RANGE=600
 SMART_FLOOR_HEIGHT=230
 function object_id(obj) return tostring(obj) end
 
+SWAT_AUTOPILOT_1517_COORDINATION={crowding=function() return false end}
 -- REPLACE_WITH_PRODUCTION_LUA --
 local function pawn(x,y,tactic)
     local a=tactic and {name='Combat',IsActivityComplete=function() return false end} or nil

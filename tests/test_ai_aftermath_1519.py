@@ -67,11 +67,25 @@ check(not issue_task(ctx,restraint,12,score,1,'smart_task'),'unknown report stat
 check(submitted==1,'unknown report never sends cuff command')
 actor.bIsReported=true;actor.bIsSurrendered=false
 check(not issue_task(ctx,restraint,13,score,1,'smart_task'),'reported but noncompliant suspect never cuffed')
-actor.bIsSurrendered=true;actor.bIsDead=true
-check(not issue_task(ctx,restraint,14,score,1,'smart_task'),'reported corpse never cuffed')
-actor.bIsDead=false
-check(issue_task(ctx,restraint,15,score,1,'smart_task'),'reported and compliant suspect eligible for cuff task')
-check(submitted==2 and ctx.smart_task.kind=='restrain','cuff scheduled only after confirmation')
+actor.bIsDead=true
+check(issue_task(ctx,restraint,14,score,1,'smart_task'),
+    'reported dead suspect must be eligible for native cuff action')
+check(submitted==2 and ctx.smart_task.kind=='restrain',
+    'native order submitted for reported corpse, no fake success flags')
+ctx.smart_task=nil
+actor.bIsArrested=true
+check(not issue_task(ctx,restraint,15,score,1,'smart_task'),
+    'already-cuffed dead suspect must not be ordered a second time')
+check(submitted==2,'existing corpse cuffs cause no duplicate native order')
+actor.bIsDead=false;actor.bIsArrested=false;actor.bIsSurrendered=true
+check(issue_task(ctx,restraint,16,score,1,'smart_task'),
+    'reported living compliant suspect also eligible for cuff task')
+check(submitted==3 and ctx.smart_task.kind=='restrain',
+    'ordinary compliant suspect cuff still works')
+ctx.smart_task=nil
+actor.bIsDead=true;actor.bIsReported=nil
+check(not issue_task(ctx,restraint,17,score,1,'smart_task'),
+    'unconfirmed report remains prohibited even on a corpse')
 local found=false
 for _,l in ipairs(logs) do if l:find('[AFTERMATH][REPORT_REQUIRED]',1,true) then found=true end end
 check(found,'refusal emits explicit diagnostic')
@@ -92,7 +106,8 @@ print('v1.5.19 report-before-restraint dispatch checks passed',checks)
         src=self.src
         scan=extract(src, 'local function scan_world(ctx, t)', '\nlocal function glow_marked(')
         self.assertIn('if reported~=true and safe_person then',scan)
-        self.assertIn('elseif reported==true and arrested~=true and dead~=true',scan)
+        self.assertIn('elseif reported==true and arrested~=true',scan)
+        self.assertIn('(dead==true or incapacitated==true or surrendered==true)',scan)
         issue=extract(src,'local function issue_task(', '\nSWAT_AUTOPILOT_153_ROLES.defer_task=')
         self.assertIn("if item.kind=='restrain' then",issue)
         self.assertIn('})~=true',issue)
