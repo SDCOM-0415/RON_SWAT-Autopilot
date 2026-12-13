@@ -21,7 +21,7 @@
 | `tools/package_vortex.py` | 生成含 14 个模块的 Vortex ZIP，并核查路径／CRC／源码一致性 |
 | `enabled.txt` | UE4SS Mod 启用标记 |
 | `git log -- Scripts/main.lua` | **唯一的历史源码记录机制**：每个版本独立 commit，对同一个文件逐次修改；包含 1.0 时期的两个调试阶段 |
-| `README.md` | 中文项目简介、功能、安装、来源及已知限制；不放按版本组织的修复详情 |
+| `README.md` | 长期稳定的项目介绍、功能、模式、安装、兼容性和授权说明；**不记录版本号、版本更新内容或版本专题，仅保留一个 CHANGELOG.md 入口** |
 | `CHANGELOG.md` | 每版具体修复、日志佐证、参数变化、回归与验证状态 |
 | `AGENTS.md` | 本工作约定 |
 | `docs/CHANGES_IN_GAME_MECHANICS_COMPAT.md` | 第三方 Game Mechanics 兼容审查，不包含原始资产 |
@@ -153,8 +153,8 @@
 ## Git 历史、版本与发布
 
 - `main` 只保存当前版本的 UE4SS 入口和模块源码；旧版本通过 Git commit 历史查阅，**不在工作树中保存版本副本**。v1.5.20 及更早的单文件源码仍可从历史的 `Scripts/main.lua` 恢复。未经所有者明确许可，不强推、不重写已有提交或移动已经发布的 Tag。
-- 每次修复独立 commit，直接更新对应 `Scripts/modules/*.lua`（需要时调整入口）；提交说明对应实际改动；`CHANGELOG.md` 同步记录问题、解决方案、测试证据及限制；必要时补 README。对比历史使用 `git diff <old> <new> -- Scripts/main.lua`，回看版本使用 `git show <sha>:Scripts/main.lua`，不要复制 Lua 文件充当版本管理。
-- 更新版本号时同步 `Scripts/main.lua` 引导版本与 `Scripts/modules/config.lua` 的 MOD_VERSION、README、CHANGELOG 和构建/发布文件名，不允许只重命名 ZIP。
+- 每次修复独立 commit，直接更新对应 `Scripts/modules/*.lua`（需要时调整入口）；提交说明对应实际改动；`CHANGELOG.md` 同步记录问题、解决方案、测试证据及限制；**正常版本更新不得修改 README 记录版本变化，只有常驻使用说明本身失效时才允许修改 README**。对比历史使用 `git diff <old> <new> -- Scripts/main.lua`，回看版本使用 `git show <sha>:Scripts/main.lua`，不要复制 Lua 文件充当版本管理。
+- 更新版本号时同步 `Scripts/main.lua` 引导版本与 `Scripts/modules/config.lua` 的 MOD_VERSION、`CHANGELOG.md` 和构建/发布文件名；**README.md 不放版本号，不随版本更新；只保留一处 CHANGELOG.md 入口**，不允许只重命名 ZIP。
 - 发布和再分发前核查 Nexus 原作者的具体许可条件；**GitHub 公开可读不等于代码自动以开源许可证授权**。
 - 当前项目未经所有者决定不自行添加 `LICENSE`、自动发布 Release 或开放无约束再分发承诺。
 
