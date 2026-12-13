@@ -48,7 +48,6 @@ ReadyOrNot/Binaries/Win64/ue4ss/Mods/
 
 [查看 CHANGELOG.md](CHANGELOG.md)
 
-## 来源与授权
+## 感谢与致敬
 
-原始项目：[SWAT Autopilot — Nexus Mods #8900](https://www.nexusmods.com/readyornot/mods/8900)，原作者 **CostMillion**。本仓库保留原作者署名及后续修改历史。
-
+原始项目：[SWAT Autopilot — Nexus Mods #8900](https://www.nexusmods.com/readyornot/mods/8900)，原作者 **CostMillion**
