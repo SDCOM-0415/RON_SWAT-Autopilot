@@ -2,6 +2,8 @@
 
 基于 [SWAT Autopilot（Nexus Mods #8900）](https://www.nexusmods.com/readyornot/mods/8900) 持续维护的《严阵以待》（Ready or Not）**UE4SS Lua 队友自动调度 Mod**。**当前二次开发维护者：SDCOM；最初原作者：CostMillion**。本仓库基于原作继续开发，并非原始 Mod 的首次发布。
 
+**仓库镜像**：[GitHub](https://github.com/SDCOM-0415/RON_SWAT-Autopilot) 与 [CNB](https://cnb.cool/SDCOM/RON_SWAT-Autopilot) 双向同步，内容一致，任选其一访问即可。
+
 > **实验性项目**：队友的移动、破门、交战、报告、上铐和收集动作仍由游戏原生 AI 执行。脚本负责选择和安排任务，并观察执行结果；派单成功不代表任务已经完成。
 
 ## 主要功能
