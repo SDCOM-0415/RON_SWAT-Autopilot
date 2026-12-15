@@ -1,0 +1,19 @@
+# CNB -> GitHub 双向同步：main 推送后同步到 GitHub 镜像仓库。
+# GitHub -> CNB 方向由 .github/workflows/sync-to-cnb.yml 负责。
+main:
+  push:
+    - runner:
+        cpus: 1
+      imports: https://cnb.cool/BlueScreen-Studio/Tech/secrets/-/blob/sdcom/github.yml
+      stages:
+        - name: sync to github
+          image: tencentcom/git-sync
+          settings:
+            target_url: https://github.com/SDCOM-0415/RON_SWAT-Autopilot.git
+            auth_type: https
+            username: ${GIT_USERNAME}
+            password: ${GIT_ACCESS_TOKEN}
+            git_user: ${GIT_USERNAME}
+            git_email: ${GIT_EMAIL}
+            force: true
+            branch: main
