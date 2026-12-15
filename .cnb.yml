@@ -1,11 +1,29 @@
 # CNB -> GitHub 双向同步：main 推送后同步到 GitHub 镜像仓库。
 # GitHub -> CNB 方向由 .github/workflows/sync-to-cnb.yml 负责。
+# 防覆盖守卫：同步前检查 GitHub 的 HEAD 是否为本地历史的祖先，
+# 两边分叉时中止并报错，避免 force push 覆盖对方的新提交。
 main:
   push:
     - runner:
         cpus: 1
       imports: https://cnb.cool/BlueScreen-Studio/Tech/secrets/-/blob/sdcom/github.yml
       stages:
+        - name: guard against overwriting github
+          script: |
+            git fetch --unshallow origin main 2>/dev/null || git fetch origin main
+            git fetch --no-tags https://github.com/SDCOM-0415/RON_SWAT-Autopilot.git main
+            TARGET=$(git rev-parse FETCH_HEAD)
+            LOCAL=$(git rev-parse HEAD)
+            echo "GitHub HEAD: $TARGET"
+            echo "CNB HEAD:    $LOCAL"
+            if [ "$TARGET" = "$LOCAL" ]; then
+              echo "两边一致，同步将无操作。"
+            elif git merge-base --is-ancestor "$TARGET" "$LOCAL"; then
+              echo "GitHub 落后于 CNB，正常同步。"
+            else
+              echo "GitHub 与 CNB 已分叉（GitHub HEAD 不在 CNB 历史中），中止同步以避免覆盖。请手动合并两边后重试。"
+              exit 1
+            fi
         - name: sync to github
           image: tencentcom/git-sync
           settings:
